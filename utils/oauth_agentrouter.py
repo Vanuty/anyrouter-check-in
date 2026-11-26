@@ -7,18 +7,23 @@ AgentRouter 没有独立的签到按钮/接口，额度只在 OAuth 登录/鉴�
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import re
 import time
+from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlencode, urlparse
 
 import httpx
-from cloakbrowser import launch_async
 
-from utils.browser import prepare_browser_page
+from utils.browser import (
+	launch_login_context,
+	load_browser_login_settings,
+	prepare_browser_page,
+	save_login_screenshot,
+)
 from utils.headers import get_browser_headers
-from utils.proxy import get_playwright_proxy
 
 logger = logging.getLogger(__name__)
 
@@ -31,11 +36,30 @@ LINUXDO_HOST = 'https://linux.do'
 LINUXDO_CONNECT_HOST = 'https://connect.linux.do'
 LINUXDO_CALLBACK_PATH = '/oauth/linuxdo'
 
-CF_WAIT_ROUNDS = 20
+CF_CHALLENGE_WAIT_SECONDS = 90
+OAUTH_APPROVE_WAIT_SECONDS = 240
 CF_WAIT_MS = 2000
+CF_WAIT_ROUNDS = CF_CHALLENGE_WAIT_SECONDS * 1000 // CF_WAIT_MS
+APPROVE_CLICK_COOLDOWN_SECONDS = 10.0
 GOTO_ATTEMPTS = 3
 RATE_LIMIT_ATTEMPTS = 4
 RATE_LIMIT_BACKOFF_SECONDS = 10
+LINUXDO_SESSION_HASH_FILE = '.linuxdo_session_hash'
+LINUXDO_APPROVE_SELECTORS = (
+	'a[href*="/oauth2/approve"]',
+	'button:has-text("允许")',
+	'a:has-text("允许")',
+	'button:has-text("Authorize")',
+	'a:has-text("Authorize")',
+	'button:has-text("同意")',
+	'input[type="submit"]',
+)
+LINUXDO_LOGIN_MARKERS = (
+	'#login-account-name',
+	'#login-account-password',
+	'#login-button',
+	'form[action*="/session"]',
+)
 
 
 def build_github_cookies(session_value: str) -> dict[str, str]:
@@ -87,16 +111,125 @@ async def _goto_with_retry(page, url: str) -> None:
 			await page.wait_for_timeout(3000)
 
 
-async def _wait_out_challenge(page) -> None:
-	"""等待 Cloudflare 挑战页（'请稍候…' 或 'Just a moment'）跳转。"""
-	for _ in range(CF_WAIT_ROUNDS):
+def _is_cloudflare_challenge(url: str, title: str) -> bool:
+	"""判断当前页面是否仍处于 Cloudflare 质询或跳转中。"""
+	lower_url = (url or '').lower()
+	if '__cf_chl_' in lower_url or '/cdn-cgi/challenge-platform' in lower_url:
+		return True
+	clean_title = (title or '').strip()
+	if not clean_title:
+		return True
+	lower_title = clean_title.lower()
+	return any(
+		marker in clean_title or marker in lower_title
+		for marker in ('请稍候', 'just a moment', 'checking your browser', 'attention required')
+	)
+
+
+async def _wait_out_challenge(page, *, timeout_seconds: float = CF_CHALLENGE_WAIT_SECONDS) -> None:
+	"""等待 Cloudflare 挑战页（'请稍候…'、'Just a moment' 或 '__cf_chl_' 跳转）完成。"""
+	deadline = time.monotonic() + timeout_seconds
+	while time.monotonic() < deadline:
+		url = getattr(page, 'url', '') or ''
 		try:
 			title = await page.title()
 		except Exception:
 			title = ''
-		if title and '请稍候' not in title and 'Just a moment' not in title:
+		if not _is_cloudflare_challenge(url, title):
 			return
 		await page.wait_for_timeout(CF_WAIT_MS)
+
+
+async def _is_linuxdo_login_page(page) -> bool:
+	"""检测 Linux DO 会话是否失效并跳转或渲染至登录页（排除 sso_provider 回调路径）。"""
+	url = getattr(page, 'url', '') or ''
+	path = urlparse(url).path.lower().rstrip('/')
+	if path.startswith('/login') or path in {'/session', '/session/new'}:
+		return True
+	for selector in LINUXDO_LOGIN_MARKERS:
+		try:
+			locator = page.locator(selector)
+			if await locator.count() > 0 and await locator.first.is_visible():
+				return True
+		except Exception:  # nosec B112
+			continue
+	return False
+
+
+async def _click_linuxdo_approve(page) -> bool:
+	"""尝试点击 Linux DO OAuth 授权确认按钮或链接。"""
+	for selector in LINUXDO_APPROVE_SELECTORS:
+		try:
+			locator = page.locator(selector)
+			if await locator.count() > 0:
+				target = locator.first
+				if await target.is_visible():
+					await target.click()
+					return True
+		except Exception:  # nosec B112
+			continue
+	return False
+
+
+async def _has_redirect_uri_error(page) -> bool:
+	"""检查页面是否提示 unauthorized_client 或 redirect_uri 不匹配。"""
+	try:
+		text = await page.evaluate('() => (document.body?.innerText || "").toLowerCase()')
+		if isinstance(text, str) and ('unauthorized_client' in text or 'redirect_uri' in text):
+			return True
+	except Exception:  # nosec B110
+		pass
+	return False
+
+
+async def _seed_linuxdo_cookies_if_needed(
+	context,
+	profile_dir: Path,
+	linuxdo_session_token: str,
+	cookies: dict[str, str],
+) -> bool:
+	"""仅在持久化 Profile 尚未登录或静态 linuxdo_session 发生变更时注入 Cookie，保留服务端轮换后的 _t/_forum_session 与 cf_clearance。"""
+	token_hash = hashlib.sha256(linuxdo_session_token.strip().encode('utf-8')).hexdigest()
+	hash_file = profile_dir / LINUXDO_SESSION_HASH_FILE
+	existing_hash = ''
+	try:
+		if hash_file.exists():
+			existing_hash = hash_file.read_text(encoding='utf-8').strip()
+	except OSError:
+		existing_hash = ''
+
+	has_persisted_t = False
+	try:
+		existing_cookies = await context.cookies()
+		has_persisted_t = any(
+			c.get('name') == '_t' and c.get('value') and 'linux.do' in (c.get('domain') or '') for c in existing_cookies
+		)
+	except Exception:  # nosec B110
+		has_persisted_t = False
+
+	if has_persisted_t and existing_hash == token_hash:
+		print('[INFO] Linux DO: Reusing persisted session & cf_clearance cookies from browser profile')
+		return False
+
+	await context.add_cookies(
+		[
+			{
+				'name': name,
+				'value': value,
+				'domain': '.linux.do',
+				'path': '/',
+				'secure': True,
+				'httpOnly': True,
+			}
+			for name, value in cookies.items()
+		]
+	)
+	try:
+		profile_dir.mkdir(parents=True, exist_ok=True)
+		hash_file.write_text(token_hash, encoding='utf-8')
+	except OSError:
+		pass
+	return True
 
 
 class AgentRouterOAuthClient:
@@ -244,18 +377,17 @@ class AgentRouterOAuthClient:
 		state: str,
 		*,
 		use_proxy: bool = False,
+		account_name: str = 'default',
+		redirect_uri: str | None = None,
+		timeout_seconds: float = OAUTH_APPROVE_WAIT_SECONDS,
 	) -> str:
-		"""通过 CloakBrowser 穿透 Cloudflare 质询并靶向截获 Linux DO 授权码。"""
+		"""通过 CloakBrowser 持久化 Profile 穿透 Cloudflare 质询并靶向截获 Linux DO 授权码。"""
 		cookies = parse_cookie_string(linuxdo_session_token)
 		if not cookies:
 			raise RuntimeError('linuxdo_session 格式无效，请提供 _t 或 _forum_session')
 
-		launch_kwargs: dict[str, Any] = {'headless': True}
-		proxy = get_playwright_proxy(use_proxy=use_proxy)
-		if proxy:
-			launch_kwargs['proxy'] = proxy
-
-		browser = await launch_async(**launch_kwargs)
+		settings = load_browser_login_settings(account_name, 'linuxdo', persist_profile=True)
+		context = await launch_login_context(settings, use_proxy=use_proxy)
 		captured: list[str] = []
 
 		async def capture(route) -> None:
@@ -266,55 +398,92 @@ class AgentRouterOAuthClient:
 			else:
 				await route.continue_()
 
+		page = None
 		try:
-			context = await browser.new_context()
-			# 种到父域 .linux.do
-			await context.add_cookies([
-				{
-					'name': name,
-					'value': value,
-					'domain': '.linux.do',
-					'path': '/',
-					'secure': True,
-					'httpOnly': True,
-				}
-				for name, value in cookies.items()
-			])
+			await _seed_linuxdo_cookies_if_needed(context, settings.profile_dir, linuxdo_session_token, cookies)
 
 			page = await context.new_page()
-			await page.route(f'**{LINUXDO_CALLBACK_PATH}**', capture)
+			callback_paths = {LINUXDO_CALLBACK_PATH}
+			if redirect_uri:
+				parsed_cb = urlparse(redirect_uri).path
+				if parsed_cb:
+					callback_paths.add(parsed_cb)
+			for cb_path in callback_paths:
+				await page.route(f'**{cb_path}**', capture)
 			await prepare_browser_page(page)
 
 			# 先访问 linux.do 过 Cloudflare 质询拿 cf_clearance
 			await _goto_with_retry(page, f'{LINUXDO_HOST}/')
 			await _wait_out_challenge(page)
+			if await _is_linuxdo_login_page(page):
+				await save_login_screenshot(page, 'linuxdo', account_name, 'linuxdo-expired', force=True)
+				raise RuntimeError('Linux DO 会话已失效（被跳转至登录页），请更新 linuxdo_session')
 
 			# 跳转授权申请
-			params = {
+			params: dict[str, str] = {
 				'response_type': 'code',
 				'client_id': self.linuxdo_client_id,
 				'state': state,
 			}
+			if redirect_uri:
+				params['redirect_uri'] = redirect_uri
 			await _goto_with_retry(page, f'{LINUXDO_CONNECT_HOST}/oauth2/authorize?{urlencode(params)}')
+			await _wait_out_challenge(page)
 
-			approved = False
-			for _ in range(CF_WAIT_ROUNDS):
+			deadline = time.monotonic() + timeout_seconds
+			last_approve_click_at: float | None = None
+			retried_with_redirect_uri = redirect_uri is not None
+
+			while time.monotonic() < deadline:
 				if captured:
 					return captured[0]
-				if not approved:
-					approve = page.locator('a[href*="/oauth2/approve/"]')
-					if await approve.count():
-						await approve.first.click()
-						approved = True
-				await page.wait_for_timeout(CF_WAIT_MS)
-				if page.url.startswith(f'{LINUXDO_HOST}/login'):
+				url_code = extract_code_from_location(getattr(page, 'url', '') or '')
+				if url_code:
+					return url_code
+
+				curr_url = getattr(page, 'url', '') or ''
+				try:
+					curr_title = await page.title()
+				except Exception:
+					curr_title = ''
+				if _is_cloudflare_challenge(curr_url, curr_title):
+					await _wait_out_challenge(page)
+					continue
+
+				if await _is_linuxdo_login_page(page):
+					await save_login_screenshot(page, 'linuxdo', account_name, 'linuxdo-expired', force=True)
 					raise RuntimeError('Linux DO 会话已失效（被跳转至登录页），请更新 linuxdo_session')
+
+				if not retried_with_redirect_uri and await _has_redirect_uri_error(page):
+					retried_with_redirect_uri = True
+					fallback_params = {
+						'response_type': 'code',
+						'client_id': self.linuxdo_client_id,
+						'state': state,
+						'redirect_uri': f'{self.domain}{LINUXDO_CALLBACK_PATH}',
+					}
+					await _goto_with_retry(
+						page, f'{LINUXDO_CONNECT_HOST}/oauth2/authorize?{urlencode(fallback_params)}'
+					)
+					await _wait_out_challenge(page)
+					continue
+
+				now = time.monotonic()
+				if last_approve_click_at is None or now - last_approve_click_at >= APPROVE_CLICK_COOLDOWN_SECONDS:
+					if await _click_linuxdo_approve(page):
+						last_approve_click_at = now
+
+				await page.wait_for_timeout(CF_WAIT_MS)
 
 			if captured:
 				return captured[0]
+			url_code = extract_code_from_location(getattr(page, 'url', '') or '')
+			if url_code:
+				return url_code
+			await save_login_screenshot(page, 'linuxdo', account_name, 'linuxdo-oauth-error', force=True)
 			raise RuntimeError(f'Linux DO 未能获取授权码（停在 {page.url[:60]}）')
 		finally:
-			await browser.close()
+			await context.close()
 
 	def callback_login(
 		self,

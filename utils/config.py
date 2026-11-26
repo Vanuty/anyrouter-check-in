@@ -175,11 +175,24 @@ class AccountConfig:
 		github_session = data.get('github_session')
 		linuxdo_session = data.get('linuxdo_session')
 
-		# 兼容直接把 user_session / _forum_session 写在 cookies 字典里的场景
+		# 兼容直接把 user_session / _t / _forum_session 写在 cookies 字典里的场景
 		if not github_session and isinstance(cookies_val, dict):
 			github_session = cookies_val.get('user_session') or cookies_val.get('github_session')
 		if not linuxdo_session and isinstance(cookies_val, dict):
-			linuxdo_session = cookies_val.get('_forum_session') or cookies_val.get('linuxdo_session')
+			if cookies_val.get('linuxdo_session'):
+				linuxdo_session = cookies_val.get('linuxdo_session')
+			else:
+				cookie_parts = []
+				if cookies_val.get('_t'):
+					t_val = str(cookies_val['_t']).strip()
+					if t_val:
+						cookie_parts.append(t_val if '=' in t_val else f'_t={t_val}')
+				if cookies_val.get('_forum_session'):
+					fs_val = str(cookies_val['_forum_session']).strip()
+					if fs_val:
+						cookie_parts.append(fs_val if '=' in fs_val else f'_forum_session={fs_val}')
+				if cookie_parts:
+					linuxdo_session = '; '.join(cookie_parts)
 
 		username_val = data.get('username') or data.get('email')
 		email_val = data.get('email') or data.get('username')
@@ -235,16 +248,22 @@ def load_accounts_config() -> list[AccountConfig] | None:
 				print(f'ERROR: Account {i + 1} configuration format is incorrect')
 				return None
 
-			has_login = bool((account_dict.get('email') or account_dict.get('username')) and account_dict.get('password'))
+			has_login = bool(
+				(account_dict.get('email') or account_dict.get('username')) and account_dict.get('password')
+			)
 			has_oauth = bool(
 				account_dict.get('github_session')
 				or account_dict.get('linuxdo_session')
-				or (isinstance(account_dict.get('cookies'), dict) and (
-					account_dict['cookies'].get('user_session')
-					or account_dict['cookies'].get('github_session')
-					or account_dict['cookies'].get('_forum_session')
-					or account_dict['cookies'].get('linuxdo_session')
-				))
+				or (
+					isinstance(account_dict.get('cookies'), dict)
+					and (
+						account_dict['cookies'].get('user_session')
+						or account_dict['cookies'].get('github_session')
+						or account_dict['cookies'].get('_t')
+						or account_dict['cookies'].get('_forum_session')
+						or account_dict['cookies'].get('linuxdo_session')
+					)
+				)
 			)
 
 			if 'api_user' not in account_dict:

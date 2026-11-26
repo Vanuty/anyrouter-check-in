@@ -109,3 +109,26 @@ async def test_launch_login_context_closes_browser_for_ephemeral_context(monkeyp
 	assert context.closed is True
 	assert browser.closed is True
 	assert not settings.profile_dir.exists()
+
+
+@pytest.mark.asyncio
+async def test_save_login_screenshot_force_bypasses_debug_mode(monkeypatch, tmp_path):
+	from unittest.mock import AsyncMock
+
+	from utils.browser import save_login_screenshot, take_pending_screenshots
+
+	monkeypatch.setenv('DEBUG_MODE', 'false')
+	monkeypatch.setenv('CHECKIN_SCREENSHOT_DIR', str(tmp_path))
+	take_pending_screenshots()
+
+	page = SimpleNamespace(screenshot=AsyncMock())
+
+	skipped = await save_login_screenshot(page, 'linuxdo', 'Acc1', 'normal-step')
+	assert skipped is None
+	assert page.screenshot.await_count == 0
+
+	forced = await save_login_screenshot(page, 'linuxdo', 'Acc1', 'oauth-error', force=True)
+	assert forced is not None
+	assert forced.parent == tmp_path
+	assert page.screenshot.await_count == 1
+	assert take_pending_screenshots() == [forced]

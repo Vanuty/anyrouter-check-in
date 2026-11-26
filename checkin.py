@@ -7,8 +7,8 @@ import asyncio
 import hashlib
 import json
 import os
-import sys
 import random
+import sys
 from datetime import datetime
 
 if hasattr(sys.stdout, 'reconfigure'):
@@ -36,11 +36,17 @@ from utils.browser import (
 )
 from utils.config import AccountConfig, AppConfig, load_accounts_config
 from utils.debug import debug_print, is_debug_enabled
+from utils.headers import get_browser_headers
 from utils.notify import notify
+from utils.oauth_agentrouter import (
+	DEFAULT_GITHUB_CLIENT_ID,
+	DEFAULT_LINUXDO_CLIENT_ID,
+	RATE_LIMIT_ATTEMPTS,
+	RATE_LIMIT_BACKOFF_SECONDS,
+	AgentRouterOAuthClient,
+)
 from utils.proxy import get_playwright_proxy, get_proxy_server
 
-from utils.headers import get_browser_headers
-from utils.oauth_agentrouter import AgentRouterOAuthClient, DEFAULT_GITHUB_CLIENT_ID, DEFAULT_LINUXDO_CLIENT_ID
 load_dotenv()
 
 BALANCE_HASH_FILE = 'balance_hash.txt'
@@ -390,7 +396,7 @@ async def check_in_account(account: AccountConfig, account_index: int, app_confi
 	all_cookies = None
 	resolved_api_user: str | None = None
 	auth_method = None
-	if account.provider == 'agentrouter' and (account.has_oauth_session() or account.cookies):
+	if account.provider == 'agentrouter' and account.has_oauth_session():
 		print(f'[INFO] {account_name}: Using in-page silent authentication for AgentRouter (Bypassing Baxia WAF)...')
 		max_ar_attempts = 2
 		for ar_attempt in range(1, max_ar_attempts + 1):
@@ -448,7 +454,11 @@ async def check_in_account(account: AccountConfig, account_index: int, app_confi
 		if not user_cookies:
 			print(f'[FAILED] {account_name}: Invalid configuration format')
 			return False, None, None
-		all_cookies = await prepare_cookies(account_name, provider_config, user_cookies)
+		if provider_config.name == 'agentrouter':
+			# AgentRouter 静态 session 无法触发登录发奖，跳过 WAF 浏览器预热直接由 run_check_in_requests 告警并返回 False
+			all_cookies = user_cookies
+		else:
+			all_cookies = await prepare_cookies(account_name, provider_config, user_cookies)
 		auth_method = 'session cookies'
 
 	if not all_cookies:
@@ -466,6 +476,61 @@ async def check_in_account(account: AccountConfig, account_index: int, app_confi
 	)
 
 
+DEFAULT_AGENTROUTER_BACKUP_DOMAIN = 'https://ps.air-outer.com'
+
+
+def _build_user_info(user_data: dict) -> dict:
+	"""从用户接口响应构建标准化余额信息字典。"""
+	quota = round(user_data.get('quota', 0) / 500000, 2)
+	used_quota = round(user_data.get('used_quota', 0) / 500000, 2)
+	return {
+		'success': True,
+		'quota': quota,
+		'used_quota': used_quota,
+		'display': f':money: Current balance: ${quota}, Used: ${used_quota}',
+	}
+
+
+async def _clear_agentrouter_session_state(page, context) -> None:
+	"""在发起 OAuth 登录前显式退出登录并清理 localStorage 与残留 session cookie，避免进入账号绑定模式或触发 state 校验异常。"""
+	await page.evaluate('''async () => {
+		try {
+			await fetch('/api/user/logout', { method: 'GET', credentials: 'include' });
+		} catch (_) {}
+		try {
+			localStorage.removeItem('user');
+			localStorage.removeItem('__agwt_rt');
+		} catch (_) {}
+	}''')
+	try:
+		existing_cookies = await context.cookies()
+		kept_cookies = [c for c in existing_cookies if c.get('name') != 'session']
+		if len(kept_cookies) != len(existing_cookies):
+			await context.clear_cookies()
+			if kept_cookies:
+				await context.add_cookies(kept_cookies)
+	except Exception:  # nosec B110
+		pass
+
+
+async def _evaluate_with_429_retry(page, script: str, arg=None, *, label: str = 'request') -> dict:
+	"""在页面内执行 JS 请求并对 HTTP 429 限流进行退避重试。"""
+	result: dict = {}
+	for attempt in range(RATE_LIMIT_ATTEMPTS):
+		if arg is None:
+			result = await page.evaluate(script)
+		else:
+			result = await page.evaluate(script, arg)
+		if result.get('status') != 429:
+			return result
+		if attempt == RATE_LIMIT_ATTEMPTS - 1:
+			break
+		backoff = RATE_LIMIT_BACKOFF_SECONDS * (attempt + 1)
+		print(f'[WARN] AgentRouter {label} hit 429 rate limit, retrying in {backoff}s...')
+		await asyncio.sleep(backoff)
+	return result
+
+
 async def run_agentrouter_browser_oauth_checkin(
 	account: AccountConfig,
 	account_name: str,
@@ -474,7 +539,6 @@ async def run_agentrouter_browser_oauth_checkin(
 	"""使用浏览器沙盒直连 AgentRouter，在已过 WAF 页面内部静默执行 OAuth 换码与签到。"""
 	print(f'[PROCESSING] {account_name}: Starting browser for in-page OAuth silent check-in...')
 	provider_name = provider_config.name or 'agentrouter'
-	login_url = f'{provider_config.domain}{provider_config.login_path}'
 	settings = load_browser_login_settings(
 		account_name,
 		provider_name,
@@ -494,66 +558,29 @@ async def run_agentrouter_browser_oauth_checkin(
 		return False, None, None
 
 	page = None
+	before_info: dict | None = None
 	try:
-		# 若已有 cookies (如 session)，注入浏览器上下文
 		user_cookies = parse_cookies(account.cookies)
-		if user_cookies:
-			domain_clean = provider_config.domain.replace('https://', '').replace('http://', '').split('/')[0]
-			await context.add_cookies([
-				{
-					'name': k,
-					'value': v,
-					'domain': domain_clean,
-					'path': '/',
-				}
-				for k, v in user_cookies.items()
-			])
+		primary_domain = provider_config.domain.rstrip('/')
+		backup_domain = (getattr(provider_config, 'backup_domain', None) or DEFAULT_AGENTROUTER_BACKUP_DOMAIN).rstrip('/')
+		candidate_domains = [primary_domain]
+		if backup_domain and backup_domain != primary_domain:
+			candidate_domains.append(backup_domain)
 
 		page = await context.new_page()
 		await prepare_browser_page(page)
-		await navigate_login_page(
-			page,
-			login_url,
-			timeout_ms,
-			provider=provider_name,
-			account_name=account_name,
-		)
 
-		# 1. 优先尝试直接用现有 session 查询（若有效直接秒级闭环）
 		api_user_header = account.api_user or ''
 		js_user = '''async (uid) => {
 			try {
 				const headers = uid ? {'new-api-user': String(uid)} : {};
 				const r = await fetch('/api/user/self', { headers });
 				const t = await r.text();
-				try { return JSON.parse(t); } catch (_) { return { success: false, error: t.slice(0, 100) }; }
+				try { return JSON.parse(t); } catch (_) { return { success: false, status: r.status, error: t.slice(0, 100) }; }
 			} catch (e) {
 				return { success: false, error: String(e) };
 			}
 		}'''
-		initial_user = await page.evaluate(js_user, api_user_header)
-
-		if initial_user.get('success') and initial_user.get('data'):
-			u = initial_user['data']
-			quota = round(u.get('quota', 0) / 500000, 2)
-			used_quota = round(u.get('used_quota', 0) / 500000, 2)
-			user_info = {
-				'success': True,
-				'quota': quota,
-				'used_quota': used_quota,
-				'display': f':money: Current balance: ${quota}, Used: ${used_quota}',
-			}
-			print(user_info['display'])
-			print(f'[SUCCESS] {account_name}: AgentRouter session verified & check-in completed!')
-			await context.close()
-			return True, user_info, user_info
-
-		# 2. 若未登录且配置了 OAuth 会话，进行静默 OAuth 流程
-		if not account.has_oauth_session():
-			print(f'[FAILED] {account_name}: No active session and no OAuth session configured')
-			await context.close()
-			return False, None, None
-
 		js_init = '''async () => {
 			try {
 				const sReq = await fetch('/api/status');
@@ -566,8 +593,10 @@ async def run_agentrouter_browser_oauth_checkin(
 				let stData = {};
 				try { stData = JSON.parse(stText); } catch (_) {}
 
+				const status = stReq.status === 429 || sReq.status === 429 ? 429 : stReq.status;
 				return {
 					success: stData?.success && !!stData?.data,
+					status,
 					state: stData?.data,
 					github_client_id: sData?.data?.github_client_id,
 					linuxdo_client_id: sData?.data?.linuxdo_client_id,
@@ -577,18 +606,82 @@ async def run_agentrouter_browser_oauth_checkin(
 				return { success: false, error: String(e) };
 			}
 		}'''
-		oauth_init = await page.evaluate(js_init)
+
+		selected_domain = primary_domain
+		oauth_init: dict = {}
+
+		for idx, active_domain in enumerate(candidate_domains):
+			has_fallback = idx < len(candidate_domains) - 1
+			if user_cookies and before_info is None:
+				domain_clean = active_domain.replace('https://', '').replace('http://', '').split('/')[0]
+				await context.add_cookies([
+					{
+						'name': k,
+						'value': v,
+						'domain': domain_clean,
+						'path': '/',
+					}
+					for k, v in user_cookies.items()
+				])
+
+			login_url = f'{active_domain}{provider_config.login_path}'
+			try:
+				await navigate_login_page(
+					page,
+					login_url,
+					timeout_ms,
+					provider=provider_name,
+					account_name=account_name,
+				)
+			except Exception as nav_exc:
+				if has_fallback:
+					print(f'[WARN] {account_name}: Primary domain {active_domain} navigation failed ({nav_exc}), trying backup domain...')
+					continue
+				raise
+
+			# 1. 若已有静态 session，先查询签到前余额用于差值核算，但绝不短路跳过 OAuth 登录发奖
+			if before_info is None and user_cookies:
+				initial_user = await page.evaluate(js_user, api_user_header)
+				if initial_user.get('success') and initial_user.get('data'):
+					before_info = _build_user_info(initial_user['data'])
+					print(f'[INFO] {account_name}: Pre-OAuth balance -> {before_info["display"]}')
+
+			# 2. 未配置 OAuth 会话时绝不伪造签到成功
+			if not account.has_oauth_session():
+				print(f'[WARN] {account_name}: AgentRouter 签到奖励仅在 OAuth/账号重新登录时发放，当前仅提供静态 Cookie，未触发发奖。')
+				await context.close()
+				return False, before_info, before_info
+
+			# 3. 显式登出并清理 localStorage (user / __agwt_rt) 与旧 session cookie，确保以 mode=login 触发签到
+			await _clear_agentrouter_session_state(page, context)
+
+			oauth_init = await _evaluate_with_429_retry(page, js_init, label='oauth/state')
+			if oauth_init.get('success') and oauth_init.get('state'):
+				selected_domain = active_domain
+				break
+
+			err_msg = oauth_init.get('error', 'Failed to fetch oauth state')
+			if has_fallback:
+				print(f'[WARN] {account_name}: In-page OAuth state fetch failed on {active_domain} ({err_msg}), trying backup domain...')
+				continue
+
+			print(f'[FAILED] {account_name}: In-page OAuth state fetch failed: {err_msg}')
+			if page is not None:
+				await save_login_screenshot(page, provider_name, account_name, 'oauth-state-error', force=True)
+			await context.close()
+			return False, before_info, before_info
 
 		if not oauth_init.get('success') or not oauth_init.get('state'):
-			print(f'[FAILED] {account_name}: In-page OAuth state fetch failed: {oauth_init.get("error")}')
+			print(f'[FAILED] {account_name}: In-page OAuth state fetch failed on all domains')
 			if page is not None:
-				await save_login_screenshot(page, provider_name, account_name, 'oauth-state-error')
+				await save_login_screenshot(page, provider_name, account_name, 'oauth-state-error', force=True)
 			await context.close()
-			return False, None, None
+			return False, before_info, before_info
 
 		state = oauth_init['state']
 		oauth_client = AgentRouterOAuthClient(
-			domain=provider_config.domain,
+			domain=selected_domain,
+			backup_domain=backup_domain,
 			github_client_id=oauth_init.get('github_client_id') or DEFAULT_GITHUB_CLIENT_ID,
 			linuxdo_client_id=oauth_init.get('linuxdo_client_id') or DEFAULT_LINUXDO_CLIENT_ID,
 		)
@@ -596,59 +689,79 @@ async def run_agentrouter_browser_oauth_checkin(
 		proxy_url = get_proxy_server(use_proxy=provider_config.use_proxy)
 		if account.github_session:
 			oauth_provider = 'github'
-			code = oauth_client.authorize_github(account.github_session, state, proxy_url=proxy_url)
+			code = await asyncio.to_thread(
+				oauth_client.authorize_github,
+				account.github_session,
+				state,
+				proxy_url=proxy_url,
+			)
 		elif account.linuxdo_session:
 			oauth_provider = 'linuxdo'
-			code = await oauth_client.authorize_linuxdo(account.linuxdo_session, state, use_proxy=provider_config.use_proxy)
+			code = await oauth_client.authorize_linuxdo(
+				account.linuxdo_session,
+				state,
+				use_proxy=provider_config.use_proxy,
+				account_name=account_name,
+			)
 		else:
 			await context.close()
-			return False, None, None
+			return False, before_info, before_info
 
-		# 3. 页面内部执行 OAuth 回调登录
+		# 4. 页面内部执行 OAuth 回调登录
 		js_login = '''async (args) => {
 			try {
 				const endpoint = '/api/oauth/' + args.provider + '?code=' + encodeURIComponent(args.code) + '&state=' + encodeURIComponent(args.state) + '&mode=login';
 				const r = await fetch(endpoint);
 				const t = await r.text();
-				try { return JSON.parse(t); } catch (_) { return { success: false, error: t.slice(0, 100) }; }
+				try {
+					const parsed = JSON.parse(t);
+					if (parsed && typeof parsed === 'object' && parsed.status === undefined) {
+						parsed.status = r.status;
+					}
+					return parsed;
+				} catch (_) {
+					return { success: false, status: r.status, error: t.slice(0, 100) };
+				}
 			} catch (e) {
 				return { success: false, error: String(e) };
 			}
 		}'''
-		login_res = await page.evaluate(js_login, {'provider': oauth_provider, 'code': code, 'state': state})
+		login_res = await _evaluate_with_429_retry(
+			page,
+			js_login,
+			{'provider': oauth_provider, 'code': code, 'state': state},
+			label='oauth/callback',
+		)
 
 		if not login_res.get('success'):
-			print(f'[FAILED] {account_name}: OAuth login callback failed: {login_res.get("message")}')
+			print(f'[FAILED] {account_name}: OAuth login callback failed: {login_res.get("message") or login_res.get("error")}')
 			if page is not None:
-				await save_login_screenshot(page, provider_name, account_name, 'oauth-callback-error')
+				await save_login_screenshot(page, provider_name, account_name, 'oauth-callback-error', force=True)
 			await context.close()
-			return False, None, None
+			return False, before_info, before_info
 
-		# 4. 页面内部查询最新用户余额
-		uid = str(login_res.get('data', {}).get('id') or account.api_user or '')
+		# 5. 页面内部查询最新用户余额，返回真实签到前后对比
+		login_data = login_res.get('data') or {}
+		uid = str(login_data.get('id') or account.api_user or '')
 		user_res = await page.evaluate(js_user, uid)
 
-		user_data = user_res.get('data') or login_res.get('data') or {}
-		quota = round(user_data.get('quota', 0) / 500000, 2)
-		used_quota = round(user_data.get('used_quota', 0) / 500000, 2)
-		user_info = {
-			'success': True,
-			'quota': quota,
-			'used_quota': used_quota,
-			'display': f':money: Current balance: ${quota}, Used: ${used_quota}',
-		}
-		print(user_info['display'])
-		print(f'[SUCCESS] {account_name}: AgentRouter OAuth silent check-in completed!')
+		user_data = user_res.get('data') or login_data or {}
+		after_info = _build_user_info(user_data)
+		print(after_info['display'])
+		if login_data.get('checked_in'):
+			print(f'[SUCCESS] {account_name}: AgentRouter OAuth silent check-in completed! Reward added to balance.')
+		else:
+			print(f'[SUCCESS] {account_name}: AgentRouter OAuth silent check-in completed!')
 		await context.close()
-		return True, user_info, user_info
+		return True, before_info, after_info
 
 	except Exception as e:
 		print(f'[FAILED] {account_name}: Browser OAuth check-in error: {e}')
 		if page is not None:
-			await save_login_screenshot(page, provider_name, account_name, 'oauth-error')
+			await save_login_screenshot(page, provider_name, account_name, 'oauth-error', force=True)
 		if context is not None:
 			await context.close()
-		return False, None, None
+		return False, before_info, before_info
 
 
 
@@ -691,7 +804,8 @@ async def run_agentrouter_oauth_checkin(
 			# 2. 授权换 code
 			if account.github_session:
 				oauth_provider = 'github'
-				code = oauth_client.authorize_github(
+				code = await asyncio.to_thread(
+					oauth_client.authorize_github,
 					account.github_session,
 					state,
 					proxy_url=proxy_url,
@@ -702,6 +816,7 @@ async def run_agentrouter_oauth_checkin(
 					account.linuxdo_session,
 					state,
 					use_proxy=provider_config.use_proxy,
+					account_name=account_name,
 				)
 			else:
 				print(f'[FAILED] {account_name}: Missing OAuth session token')
@@ -950,7 +1065,7 @@ async def main():
 		time_info = f'[TIME] Execution time: {datetime.now().strftime("%Y-%m-%d %H:%M:%S")}'
 
 		notify_content = '\n\n'.join([time_info, '\n'.join(notification_content), '\n'.join(summary)])
-		screenshot_paths = take_pending_screenshots() if is_debug_enabled() else []
+		screenshot_paths = take_pending_screenshots()
 		if screenshot_paths:
 			github_run_id = os.getenv('GITHUB_RUN_ID', '').strip()
 			github_repo = os.getenv('GITHUB_REPOSITORY', '').strip()

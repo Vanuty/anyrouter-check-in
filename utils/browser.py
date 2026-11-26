@@ -261,8 +261,10 @@ async def save_login_screenshot(
 	provider: str,
 	account_name: str,
 	label: str,
+	*,
+	force: bool = False,
 ) -> Path | None:
-	if not is_debug_enabled():
+	if not force and not is_debug_enabled():
 		return None
 
 	screenshot_dir = get_screenshot_dir()

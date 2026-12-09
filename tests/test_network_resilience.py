@@ -1,7 +1,9 @@
+from unittest.mock import AsyncMock, MagicMock
+
 import pytest
-from unittest.mock import AsyncMock, MagicMock, patch
-from utils.proxy import heal_proxy_connection
+
 from utils.browser import navigate_login_page
+from utils.proxy import heal_proxy_connection
 
 
 def test_heal_proxy_connection_unreachable():

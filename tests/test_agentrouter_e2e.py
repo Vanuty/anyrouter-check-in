@@ -1,9 +1,9 @@
-from unittest.mock import MagicMock, patch
-import pytest
-import httpx
+from unittest.mock import patch
 
-from utils.config import AccountConfig, AppConfig
+import pytest
+
 from checkin import run_agentrouter_oauth_checkin
+from utils.config import AccountConfig, AppConfig
 
 
 @pytest.mark.asyncio

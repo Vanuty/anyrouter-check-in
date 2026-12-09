@@ -50,13 +50,15 @@ if ! curl --retry 5 --retry-delay 3 --retry-all-errors --http1.1 -fsSL -k -H "Us
 	exit 0
 fi
 
-# Filter subscription using Python stdlib: retain clean VMess TCP nodes (low WAF risk, zero UDP drops)
+# Filter subscription using Python stdlib: retain all real proxy nodes across protocols while stripping dummy info lines
 echo "[INFO] Filtering and optimizing subscription proxy nodes..."
 python3 -c "
 with open('subscription.yaml', 'r', encoding='utf-8') as f:
     lines = f.readlines()
 
+dummy_keywords = ('剩余流量', '距离下次', '套餐到期', '剩余', '重置', '到期', 'Expire', 'Traffic')
 new_lines = []
+proxy_lines = []
 in_proxies = False
 for line in lines:
     if line.startswith('proxies:'):
@@ -68,19 +70,18 @@ for line in lines:
             in_proxies = False
             new_lines.append(line)
             continue
-        # Prioritize clean VMess nodes and exclude dummy/status nodes
-        if 'type: vmess' in line and not any(k in line for k in ['剩余', '重置', '到期']):
+        if 'type:' in line and not any(k in line for k in dummy_keywords):
             new_lines.append(line)
+            proxy_lines.append(line)
     else:
         new_lines.append(line)
 
-vmess_count = sum(1 for l in new_lines if 'type: vmess' in l)
-if vmess_count > 0:
+if proxy_lines:
     with open('subscription.yaml', 'w', encoding='utf-8') as f:
         f.writelines(new_lines)
-    print(f'[INFO] Retained {vmess_count} clean VMess proxy nodes (bypassing datacenter/WAF blocks)')
+    print(f'[INFO] Retained {len(proxy_lines)} real proxy nodes across all protocols')
 else:
-    print('[WARN] No VMess nodes detected, keeping original subscription')
+    print('[WARN] No single-line proxy nodes filtered, keeping original subscription')
 "
 
 echo "[INFO] Downloading mihomo ${MIHOMO_VERSION}..."
@@ -120,7 +121,7 @@ proxy-groups:
     type: url-test
     url: "${PROXY_TEST_URL}"
     interval: 60
-    tolerance: 50
+    tolerance: 150
     lazy: false
     filter: "(?i)新加坡|SG|Singapore"
     use:
@@ -130,9 +131,18 @@ proxy-groups:
     type: url-test
     url: "${PROXY_TEST_URL}"
     interval: 60
-    tolerance: 50
+    tolerance: 150
     lazy: false
     filter: "(?i)新加坡|SG|Singapore|香港|HK|Hong|日本|JP|Japan|台湾|TW|Taiwan|美国|US|America"
+    use:
+      - subscription
+
+  - name: CHECKIN_ANY
+    type: url-test
+    url: "${PROXY_TEST_URL}"
+    interval: 60
+    tolerance: 150
+    lazy: false
     use:
       - subscription
 
@@ -144,6 +154,7 @@ proxy-groups:
     proxies:
       - CHECKIN_SG
       - CHECKIN_ALL
+      - CHECKIN_ANY
 
 rules:
   - MATCH,CHECKIN
@@ -158,8 +169,9 @@ PROXY_URL="http://127.0.0.1:${PROXY_PORT}"
 # Trigger immediate parallel latency benchmarks via REST API
 echo "[INFO] Triggering initial proxy group delay benchmarks..."
 sleep 1
-curl -s "http://127.0.0.1:9090/group/CHECKIN_SG/delay?url=${PROXY_TEST_URL}&timeout=4000" >/dev/null 2>&1 || true
-curl -s "http://127.0.0.1:9090/group/CHECKIN_ALL/delay?url=${PROXY_TEST_URL}&timeout=4000" >/dev/null 2>&1 || true
+curl -s "http://127.0.0.1:9090/group/CHECKIN_SG/delay?url=${PROXY_TEST_URL}&timeout=5000" >/dev/null 2>&1 || true
+curl -s "http://127.0.0.1:9090/group/CHECKIN_ALL/delay?url=${PROXY_TEST_URL}&timeout=5000" >/dev/null 2>&1 || true
+curl -s "http://127.0.0.1:9090/group/CHECKIN_ANY/delay?url=${PROXY_TEST_URL}&timeout=5000" >/dev/null 2>&1 || true
 
 READY=false
 SELECTED_GROUP="none"
@@ -185,8 +197,9 @@ for attempt in $(seq 1 35); do
 	fi
 	echo "[INFO] Waiting for proxy to select active node (${attempt}/35)... (group: ${SELECTED_GROUP}, node: ${SELECTED_NODE})"
 	if (( attempt % 5 == 0 )); then
-		curl -s "http://127.0.0.1:9090/group/CHECKIN_SG/delay?url=${PROXY_TEST_URL}&timeout=4000" >/dev/null 2>&1 || true
-		curl -s "http://127.0.0.1:9090/group/CHECKIN_ALL/delay?url=${PROXY_TEST_URL}&timeout=4000" >/dev/null 2>&1 || true
+		curl -s "http://127.0.0.1:9090/group/CHECKIN_SG/delay?url=${PROXY_TEST_URL}&timeout=5000" >/dev/null 2>&1 || true
+		curl -s "http://127.0.0.1:9090/group/CHECKIN_ALL/delay?url=${PROXY_TEST_URL}&timeout=5000" >/dev/null 2>&1 || true
+		curl -s "http://127.0.0.1:9090/group/CHECKIN_ANY/delay?url=${PROXY_TEST_URL}&timeout=5000" >/dev/null 2>&1 || true
 	fi
 	sleep 2
 done
@@ -222,8 +235,9 @@ for ar_attempt in $(seq 1 3); do
 		break
 	fi
 	echo "[WARN] AgentRouter connectivity check (attempt ${ar_attempt}/3) returned: ${AR_TITLE}, triggering proxy re-benchmark..."
-	curl -s "http://127.0.0.1:9090/group/CHECKIN_SG/delay?url=${PROXY_TEST_URL}&timeout=4000" >/dev/null 2>&1 || true
-	curl -s "http://127.0.0.1:9090/group/CHECKIN_ALL/delay?url=${PROXY_TEST_URL}&timeout=4000" >/dev/null 2>&1 || true
+	curl -s "http://127.0.0.1:9090/group/CHECKIN_SG/delay?url=${PROXY_TEST_URL}&timeout=5000" >/dev/null 2>&1 || true
+	curl -s "http://127.0.0.1:9090/group/CHECKIN_ALL/delay?url=${PROXY_TEST_URL}&timeout=5000" >/dev/null 2>&1 || true
+	curl -s "http://127.0.0.1:9090/group/CHECKIN_ANY/delay?url=${PROXY_TEST_URL}&timeout=5000" >/dev/null 2>&1 || true
 	curl -X DELETE "http://127.0.0.1:9090/connections" >/dev/null 2>&1 || true
 	sleep 3
 done

@@ -93,13 +93,16 @@ jobs:
 
     - name: 配置代理
       env:
-        CHECKIN_PROXY_URL: ${{ secrets.CHECKIN_PROXY_URL }}
+        SOFTETHER_VPN_CONFIG: ${{ secrets.SOFTETHER_VPN_CONFIG }}
         PROXY_SUBSCRIPTION_URL: ${{ secrets.PROXY_SUBSCRIPTION_URL }}
+        PROXY_SHARE_LINKS: ${{ secrets.PROXY_SHARE_LINKS }}
+        CHECKIN_PROXY_URL: ${{ secrets.CHECKIN_PROXY_URL }}
         PROXY_TEST_URL: https://www.google.com/generate_204
         DIRECT_PROXY_TEST_URL: https://agentrouter.org
         MIHOMO_VERSION: v1.19.27
+        SINGBOX_VERSION: v1.14.1
         PROXY_REQUIRED: false
-      run: bash scripts/setup_mihomo_proxy.sh
+      run: bash scripts/setup_proxy.sh
 
     - name: 随机 Jitter 延迟（拟真人类作息）
       if: github.event_name == 'schedule'
@@ -152,7 +155,7 @@ jobs:
 
     - name: 停止代理
       if: always()
-      run: bash scripts/stop_mihomo_proxy.sh
+      run: bash scripts/stop_proxy.sh
 
     - name: 执行结果
       if: always()

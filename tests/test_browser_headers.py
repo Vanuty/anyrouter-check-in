@@ -1,4 +1,4 @@
-from utils.headers import get_browser_headers, DEFAULT_USER_AGENT
+from utils.headers import DEFAULT_USER_AGENT, get_browser_headers
 
 
 def test_get_browser_headers_default():

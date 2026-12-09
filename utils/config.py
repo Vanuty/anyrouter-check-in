@@ -8,6 +8,8 @@ import os
 from dataclasses import dataclass
 from typing import Dict, List, Literal
 
+NEW_API_CHECKIN_PATH = '/api/user/checkin'
+
 
 @dataclass
 class ProviderConfig:
@@ -16,6 +18,8 @@ class ProviderConfig:
 	name: str
 	domain: str
 	login_path: str = '/login'
+	login_api_path: str = '/api/user/login'
+	backup_domain: str | None = None
 	sign_in_path: str | None = '/api/user/sign_in'
 	user_info_path: str = '/api/user/self'
 	api_user_key: str = 'new-api-user'
@@ -54,6 +58,8 @@ class ProviderConfig:
 			name=name,
 			domain=data['domain'],
 			login_path=data.get('login_path', defaults.login_path if defaults else '/login'),
+			login_api_path=data.get('login_api_path', defaults.login_api_path if defaults else '/api/user/login'),
+			backup_domain=data.get('backup_domain', defaults.backup_domain if defaults else None),
 			sign_in_path=data.get('sign_in_path', defaults.sign_in_path if defaults else '/api/user/sign_in'),
 			user_info_path=data.get('user_info_path', defaults.user_info_path if defaults else '/api/user/self'),
 			api_user_key=data.get('api_user_key', defaults.api_user_key if defaults else 'new-api-user'),
@@ -86,7 +92,7 @@ class AppConfig:
 				name='anyrouter',
 				domain='https://anyrouter.top',
 				login_path='/login',
-				sign_in_path='/api/user/sign_in',
+				sign_in_path=NEW_API_CHECKIN_PATH,
 				user_info_path='/api/user/self',
 				api_user_key='new-api-user',
 				bypass_method='waf_cookies',
@@ -98,6 +104,7 @@ class AppConfig:
 				name='agentrouter',
 				domain='https://agentrouter.org',
 				login_path='/login',
+				backup_domain='https://ps.air-outer.com',
 				sign_in_path=None,  # 无需签到接口，查询用户信息时自动完成签到
 				user_info_path='/api/user/self',
 				api_user_key='new-api-user',
@@ -151,6 +158,7 @@ class AccountConfig:
 
 	cookies: dict | str | None
 	api_user: str | None = None
+	token: str | None = None
 	provider: str = 'anyrouter'
 	name: str | None = None
 	email: str | None = None
@@ -200,6 +208,7 @@ class AccountConfig:
 		return cls(
 			cookies=cookies_val,
 			api_user=data.get('api_user'),
+			token=data.get('token'),
 			provider=provider,
 			name=name if name else None,
 			email=email_val,
@@ -208,6 +217,10 @@ class AccountConfig:
 			github_session=github_session,
 			linuxdo_session=linuxdo_session,
 		)
+
+	def has_access_token(self) -> bool:
+		"""是否配置了访问令牌登录"""
+		return bool(self.token and str(self.token).strip())
 
 	def has_oauth_session(self) -> bool:
 		"""是否配置了第三方 OAuth 会话"""
@@ -248,6 +261,7 @@ def load_accounts_config() -> list[AccountConfig] | None:
 				print(f'ERROR: Account {i + 1} configuration format is incorrect')
 				return None
 
+			has_token = bool(account_dict.get('token'))
 			has_login = bool(
 				(account_dict.get('email') or account_dict.get('username')) and account_dict.get('password')
 			)
@@ -267,16 +281,16 @@ def load_accounts_config() -> list[AccountConfig] | None:
 			)
 
 			if 'api_user' not in account_dict:
-				if not has_login and not has_oauth:
+				if not has_token and not has_login and not has_oauth:
 					print(
-						f'ERROR: Account {i + 1} missing required field (api_user) - only email+password or OAuth login can omit it'
+						f'ERROR: Account {i + 1} missing required field (api_user) - only token, email+password, or OAuth login can omit it'
 					)
 					return None
 
 			has_cookies = bool('cookies' in account_dict and account_dict['cookies'])
 
-			if not has_cookies and not has_login and not has_oauth:
-				print(f'ERROR: Account {i + 1} must have either cookies, email+password, or oauth session')
+			if not has_cookies and not has_token and not has_login and not has_oauth:
+				print(f'ERROR: Account {i + 1} must have either cookies, token, email+password, or oauth session')
 				return None
 
 			if 'name' in account_dict and not account_dict['name']:

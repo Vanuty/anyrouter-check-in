@@ -516,11 +516,33 @@ async def verify_browser_login(page: Page, console_url: str, timeout_ms: int) ->
 
 		if captured_profile is None:
 			try:
-				await asyncio.wait_for(verified.wait(), timeout=verify_timeout / 1000)
+				await asyncio.wait_for(verified.wait(), timeout=min(verify_timeout, 10_000) / 1000)
 			except TimeoutError:
 				pass
 	finally:
 		page.remove_listener('response', on_response)
+
+	if captured_profile is None and CONSOLE_PATH in page.url.lower():
+		try:
+			payload = await page.evaluate(
+				"""async () => {
+					try {
+						let uid = '';
+						try {
+							const u = JSON.parse(localStorage.getItem('user') || '{}');
+							if (u && u.id) uid = String(u.id);
+						} catch (_) {}
+						const headers = uid ? {'new-api-user': uid} : {};
+						const r = await fetch('/api/user/self', { headers });
+						return await r.json();
+					} catch (_) {
+						return null;
+					}
+				}"""
+			)
+			captured_profile = _extract_user_profile(payload)
+		except Exception:  # nosec B110
+			pass
 
 	if captured_profile:
 		if is_debug_enabled():

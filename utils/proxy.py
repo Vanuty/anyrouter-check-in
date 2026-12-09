@@ -52,7 +52,7 @@ def heal_proxy_connection(
 			pass
 
 		# 2. 并发触发所有代理组测速自愈，促使 Mihomo 剔除超时节点并切换健康节点
-		for group in ['CHECKIN_SG', 'CHECKIN_ALL', 'CHECKIN_ANY', 'CHECKIN']:
+		for group in ['CHECKIN_AUTO', 'CHECKIN_SG', 'CHECKIN_ALL', 'CHECKIN_ANY', 'CHECKIN']:
 			try:
 				url = f'{ctrl_base}/group/{group}/delay?timeout=3000'
 				with urllib.request.urlopen(urllib.request.Request(url, method='GET'), timeout=timeout):

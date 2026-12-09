@@ -117,27 +117,7 @@ proxy-providers:
       url: https://www.gstatic.com/generate_204
 
 proxy-groups:
-  - name: CHECKIN_SG
-    type: url-test
-    url: "${PROXY_TEST_URL}"
-    interval: 60
-    tolerance: 150
-    lazy: false
-    filter: "(?i)新加坡|SG|Singapore"
-    use:
-      - subscription
-
-  - name: CHECKIN_ALL
-    type: url-test
-    url: "${PROXY_TEST_URL}"
-    interval: 60
-    tolerance: 150
-    lazy: false
-    filter: "(?i)新加坡|SG|Singapore|香港|HK|Hong|日本|JP|Japan|台湾|TW|Taiwan|美国|US|America"
-    use:
-      - subscription
-
-  - name: CHECKIN_ANY
+  - name: CHECKIN_AUTO
     type: url-test
     url: "${PROXY_TEST_URL}"
     interval: 60
@@ -147,14 +127,11 @@ proxy-groups:
       - subscription
 
   - name: CHECKIN
-    type: fallback
-    url: "${PROXY_TEST_URL}"
-    interval: 60
-    lazy: false
+    type: select
     proxies:
-      - CHECKIN_SG
-      - CHECKIN_ALL
-      - CHECKIN_ANY
+      - CHECKIN_AUTO
+    use:
+      - subscription
 
 rules:
   - MATCH,CHECKIN
@@ -166,46 +143,155 @@ echo $! > mihomo.pid
 
 PROXY_URL="http://127.0.0.1:${PROXY_PORT}"
 
-# Trigger immediate parallel latency benchmarks via REST API
-echo "[INFO] Triggering initial proxy group delay benchmarks..."
-sleep 1
-curl -s "http://127.0.0.1:9090/group/CHECKIN_SG/delay?url=${PROXY_TEST_URL}&timeout=5000" >/dev/null 2>&1 || true
-curl -s "http://127.0.0.1:9090/group/CHECKIN_ALL/delay?url=${PROXY_TEST_URL}&timeout=5000" >/dev/null 2>&1 || true
-curl -s "http://127.0.0.1:9090/group/CHECKIN_ANY/delay?url=${PROXY_TEST_URL}&timeout=5000" >/dev/null 2>&1 || true
+echo "[INFO] Benchmarking all proxy nodes and probing AgentRouter WAF pass..."
+set +e
+python3 - <<PYEOF
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+import urllib.parse
+import urllib.request
 
-READY=false
-SELECTED_GROUP="none"
-SELECTED_NODE="none"
+CTRL = "http://127.0.0.1:9090"
+PROXY_URL = "${PROXY_URL}"
+TEST_URL = "${PROXY_TEST_URL}"
+RUNNER_DIRECT_IP = "${RUNNER_DIRECT_IP}"
+GITHUB_ENV = os.environ.get("GITHUB_ENV", "")
+UA = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/138.0.0.0 Safari/537.36"
 
-for attempt in $(seq 1 35); do
-	G_NAME=$(curl -s "http://127.0.0.1:9090/proxies/CHECKIN" 2>/dev/null | python3 -c "import sys, json; print(json.load(sys.stdin).get('now', ''))" 2>/dev/null || echo "")
-	if [[ -n "${G_NAME}" && "${G_NAME}" != "COMPATIBLE" && "${G_NAME}" != "DIRECT" && "${G_NAME}" != "REJECT" ]]; then
-		SELECTED_GROUP="${G_NAME}"
-		N_NAME=$(curl -s "http://127.0.0.1:9090/proxies/${SELECTED_GROUP}" 2>/dev/null | python3 -c "import sys, json; print(json.load(sys.stdin).get('now', ''))" 2>/dev/null || echo "${SELECTED_GROUP}")
-		if [[ -n "${N_NAME}" && "${N_NAME}" != "COMPATIBLE" && "${N_NAME}" != "DIRECT" && "${N_NAME}" != "REJECT" ]]; then
-			SELECTED_NODE="${N_NAME}"
-			# Verify HTTP 204 connectivity through proxy
-			if curl -fsS -x "${PROXY_URL}" --max-time 8 "${PROXY_TEST_URL}" -o /dev/null 2>/dev/null; then
-				# Verify outbound IP is different from runner direct IP (not Azure direct traffic)
-				PROXY_OUTBOUND_IP=$(curl -s -x "${PROXY_URL}" --max-time 8 "https://api.ipify.org" 2>/dev/null || echo "")
-				if [[ -n "${PROXY_OUTBOUND_IP}" && ( -z "${RUNNER_DIRECT_IP}" || "${PROXY_OUTBOUND_IP}" != "${RUNNER_DIRECT_IP}" ) ]]; then
-					READY=true
-					break
-				fi
-			fi
-		fi
-	fi
-	echo "[INFO] Waiting for proxy to select active node (${attempt}/35)... (group: ${SELECTED_GROUP}, node: ${SELECTED_NODE})"
-	if (( attempt % 5 == 0 )); then
-		curl -s "http://127.0.0.1:9090/group/CHECKIN_SG/delay?url=${PROXY_TEST_URL}&timeout=5000" >/dev/null 2>&1 || true
-		curl -s "http://127.0.0.1:9090/group/CHECKIN_ALL/delay?url=${PROXY_TEST_URL}&timeout=5000" >/dev/null 2>&1 || true
-		curl -s "http://127.0.0.1:9090/group/CHECKIN_ANY/delay?url=${PROXY_TEST_URL}&timeout=5000" >/dev/null 2>&1 || true
-	fi
-	sleep 2
-done
+def ctrl_req(path, method="GET", body=None, timeout=10):
+    data = json.dumps(body).encode("utf-8") if body is not None else None
+    headers = {"Content-Type": "application/json"} if body is not None else {}
+    req = urllib.request.Request(f"{CTRL}{path}", data=data, headers=headers, method=method)
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        raw = resp.read().decode("utf-8", errors="replace")
+        return json.loads(raw) if raw.strip() else {}
 
-if [[ "${READY}" != "true" ]]; then
-	echo "[FAILED] Proxy health check failed: no valid proxy node selected or outbound is direct runner IP"
+def get_alive_nodes():
+    data = ctrl_req("/proxies")
+    proxies = data.get("proxies", {})
+    ignored = {"DIRECT", "REJECT", "COMPATIBLE", "PASS", "CHECKIN", "CHECKIN_AUTO", "GLOBAL"}
+    alive = []
+    dead = []
+    for name, info in proxies.items():
+        if name in ignored:
+            continue
+        ptype = str(info.get("type", ""))
+        if ptype in ("Selector", "URLTest", "Fallback", "LoadBalance", "Direct", "Reject", "Compatible", "Pass"):
+            continue
+        history = info.get("history") or []
+        delay = history[-1].get("delay", 0) if history else 0
+        if isinstance(delay, (int, float)) and delay > 0:
+            alive.append((name, ptype, int(delay)))
+        else:
+            dead.append((name, ptype))
+    return alive, dead
+
+alive_nodes = []
+dead_nodes = []
+for round_idx in range(3):
+    try:
+        q = urllib.parse.urlencode({"url": TEST_URL, "timeout": "5000"})
+        ctrl_req(f"/group/CHECKIN_AUTO/delay?{q}", timeout=12)
+    except Exception:
+        pass
+    time.sleep(2)
+    try:
+        alive_nodes, dead_nodes = get_alive_nodes()
+    except Exception:
+        alive_nodes, dead_nodes = [], []
+    if alive_nodes:
+        break
+
+print(f"[INFO] Node benchmark summary: {len(alive_nodes)} alive, {len(dead_nodes)} dead/timeout")
+if not alive_nodes:
+    print("[FAILED] Proxy health check failed: 0 alive nodes in subscription")
+    sys.exit(2)
+
+def sort_key(item):
+    name, ptype, delay = item
+    proto_rank = 1 if "hysteria" in ptype.lower() else 0
+    upper = name.upper()
+    if "SG" in upper or "SINGAPORE" in name or "新加坡" in name:
+        region_rank = 0
+    elif "HK" in upper or "HONG" in upper or "香港" in name:
+        region_rank = 1
+    elif "TW" in upper or "TAIWAN" in upper or "台湾" in name:
+        region_rank = 2
+    elif "JP" in upper or "JAPAN" in upper or "日本" in name:
+        region_rank = 3
+    elif "US" in upper or "AMERICA" in upper or "美国" in name:
+        region_rank = 4
+    else:
+        region_rank = 5
+    return (proto_rank, region_rank, delay)
+
+alive_nodes.sort(key=sort_key)
+
+def curl_get(url, max_time=10, ua=None):
+    cmd = ["curl", "-sL", "-x", PROXY_URL, "--max-time", str(max_time)]
+    if ua:
+        cmd.extend(["-H", f"User-Agent: {ua}"])
+    cmd.append(url)
+    res = subprocess.run(cmd, capture_output=True, text=True, errors="replace")
+    return res.returncode, res.stdout.strip()
+
+def write_env_and_exit(node_name):
+    print(f"[INFO] Proxy is scoped to CHECKIN_PROXY_URL (browser/python only, not global HTTP_PROXY)")
+    if GITHUB_ENV:
+        with open(GITHUB_ENV, "a", encoding="utf-8") as f:
+            f.write(f"CHECKIN_PROXY_URL={PROXY_URL}\n")
+    sys.exit(0)
+
+fastest_valid = None
+for name, ptype, delay in alive_nodes:
+    try:
+        ctrl_req("/proxies/CHECKIN", method="PUT", body={"name": name})
+        ctrl_req("/connections", method="DELETE")
+    except Exception as exc:
+        print(f"[WARN] Failed to switch to {name}: {exc}")
+        continue
+
+    rc_ip, out_ip = curl_get("https://api.ipify.org", max_time=8)
+    if rc_ip != 0 or not out_ip or (RUNNER_DIRECT_IP and out_ip == RUNNER_DIRECT_IP):
+        print(f"[PROBE] {name} ({ptype}, {delay}ms) -> ip check failed (ip={out_ip!r})")
+        continue
+
+    if fastest_valid is None:
+        fastest_valid = name
+
+    _, info_raw = curl_get("http://ip-api.com/line?fields=country,isp,query", max_time=6)
+    info_parts = [p.strip() for p in info_raw.splitlines() if p.strip()]
+    route_desc = " / ".join(info_parts) if info_parts else out_ip
+
+    _, body = curl_get("https://agentrouter.org", max_time=10, ua=UA)
+    title_match = re.search(r"<title>(.*?)</title>", body, re.IGNORECASE | re.DOTALL)
+    title = title_match.group(1).strip() if title_match else ""
+    has_waf = bool(re.search(r"Access Verification|Please slide to verify|请进行验证", body, re.IGNORECASE))
+    print(f"[PROBE] {name} ({ptype}, {delay}ms) -> {route_desc} | title={title!r} | waf={has_waf}")
+
+    if "Agent Router" in title and not has_waf:
+        print(f"[SUCCESS] Proxy is ready: {PROXY_URL}")
+        print(f"[SUCCESS] Locked clean AgentRouter proxy node: {name} ({ptype}, {route_desc})")
+        write_env_and_exit(name)
+
+fallback_node = fastest_valid or alive_nodes[0][0]
+try:
+    ctrl_req("/proxies/CHECKIN", method="PUT", body={"name": fallback_node})
+    ctrl_req("/connections", method="DELETE")
+except Exception:
+    pass
+print(f"[WARN] All {len(alive_nodes)} alive proxy nodes triggered AgentRouter WAF challenge; keeping fastest alive node: {fallback_node}")
+print(f"[SUCCESS] Proxy is ready (WAF-challenged): {PROXY_URL}")
+write_env_and_exit(fallback_node)
+PYEOF
+SELECTOR_RC=$?
+set -e
+
+if [[ "${SELECTOR_RC}" -ne 0 ]]; then
 	tail -n 40 mihomo.log || true
 	if [[ -f mihomo.pid ]]; then
 		kill "$(cat mihomo.pid)" 2>/dev/null || true
@@ -214,35 +300,4 @@ if [[ "${READY}" != "true" ]]; then
 		exit 1
 	fi
 	exit 0
-fi
-
-echo "[SUCCESS] Proxy is ready: ${PROXY_URL}"
-echo "[INFO] Active Proxy Node: ${SELECTED_NODE} (Group: ${SELECTED_GROUP})"
-
-# Test and verify outbound IP and Country
-OUTBOUND_INFO=$(curl -s -x "${PROXY_URL}" --max-time 15 "http://ip-api.com/line?fields=country,city,query,isp" 2>/dev/null || echo "unknown")
-echo "[INFO] Outbound Route Details:"
-echo "${OUTBOUND_INFO}"
-
-# Probe AgentRouter web page to verify anti-bot bypass
-echo "[INFO] Probing AgentRouter connectivity via proxy..."
-AR_READY=false
-for ar_attempt in $(seq 1 3); do
-	AR_TITLE=$(curl -s -L -x "${PROXY_URL}" --max-time 15 "https://agentrouter.org" 2>/dev/null | grep -o '<title>[^<]*</title>' || echo "none")
-	if [[ "${AR_TITLE}" =~ "Agent Router" ]]; then
-		AR_READY=true
-		echo "[INFO] AgentRouter Page Title: ${AR_TITLE}"
-		break
-	fi
-	echo "[WARN] AgentRouter connectivity check (attempt ${ar_attempt}/3) returned: ${AR_TITLE}, triggering proxy re-benchmark..."
-	curl -s "http://127.0.0.1:9090/group/CHECKIN_SG/delay?url=${PROXY_TEST_URL}&timeout=5000" >/dev/null 2>&1 || true
-	curl -s "http://127.0.0.1:9090/group/CHECKIN_ALL/delay?url=${PROXY_TEST_URL}&timeout=5000" >/dev/null 2>&1 || true
-	curl -s "http://127.0.0.1:9090/group/CHECKIN_ANY/delay?url=${PROXY_TEST_URL}&timeout=5000" >/dev/null 2>&1 || true
-	curl -X DELETE "http://127.0.0.1:9090/connections" >/dev/null 2>&1 || true
-	sleep 3
-done
-
-echo "[INFO] Proxy is scoped to CHECKIN_PROXY_URL (browser/python only, not global HTTP_PROXY)"
-if [[ -n "${GITHUB_ENV:-}" ]]; then
-	echo "CHECKIN_PROXY_URL=${PROXY_URL}" >> "${GITHUB_ENV}"
 fi

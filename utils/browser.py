@@ -324,13 +324,36 @@ async def _settle_page(page: Page, delay_seconds: float, networkidle_timeout_ms:
 	await _wait_for_optional_load_state(page, 'networkidle', networkidle_timeout_ms)
 
 
-async def _wait_for_login_shell(page: Page, timeout_ms: int) -> bool:
-	shell_timeout = min(timeout_ms, 60_000)
+async def _is_interactive_waf_slider(page: Page) -> bool:
 	try:
-		await page.wait_for_function(_LOGIN_SHELL_READY_JS, timeout=shell_timeout)
-		return True
+		res = await page.evaluate(
+			"""() => {
+				if (document.readyState !== 'complete') return false;
+				const text = document.body?.innerText || '';
+				if (/Access Verification|Please slide to verify|请进行验证|滑动验证/i.test(text)) return true;
+				return !!document.querySelector('.nc-container, #nocaptcha, iframe[src*="slide"]');
+			}"""
+		)
+		return res is True
 	except Exception:  # nosec B110
 		return False
+
+
+async def _wait_for_login_shell(page: Page, timeout_ms: int) -> bool:
+	shell_timeout = min(timeout_ms, 60_000)
+	start = time.monotonic()
+	deadline = start + shell_timeout / 1000
+	while time.monotonic() < deadline:
+		try:
+			if await page.evaluate(_LOGIN_SHELL_READY_JS):
+				return True
+		except Exception:  # nosec B110
+			pass
+		if time.monotonic() - start >= 12.0 and await _is_interactive_waf_slider(page):
+			print('[WARN] Interactive WAF slider detected, stopping wait early')
+			return False
+		await asyncio.sleep(1)
+	return False
 
 
 async def navigate_login_page(
@@ -390,6 +413,10 @@ async def navigate_login_page(
 				await save_login_screenshot(page, provider, account_name, f'login-shell-attempt-{attempt + 1}')
 		except Exception:  # nosec B110
 			pass
+
+		if attempt >= 1 and await _is_interactive_waf_slider(page):
+			print('[WARN] Interactive WAF slider persisted across attempts, aborting remaining retries early')
+			break
 
 		if attempt < 2:
 			wait_secs = 5 + (attempt * 3)

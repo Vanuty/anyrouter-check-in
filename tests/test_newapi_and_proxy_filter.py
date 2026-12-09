@@ -110,24 +110,29 @@ async def test_agentrouter_credential_priority_and_oauth_fallback(monkeypatch):
 
 
 def test_mihomo_subscription_filter_keeps_hysteria2_and_vmess_real_nodes():
-	"""验证 setup_mihomo_proxy.sh 的过滤规则保留 hysteria2 与 vmess 真实节点，仅剔除信息占位行。"""
+	"""验证 setup_mihomo_proxy.sh 的原生 exclude-filter 正则剔除信息占位行并保留真实节点。"""
+	import re
+
 	script_path = Path(__file__).parent.parent / 'scripts' / 'setup_mihomo_proxy.sh'
 	script_text = script_path.read_text(encoding='utf-8')
-	assert "dummy_keywords = ('剩余流量', '距离下次', '套餐到期', '剩余', '重置', '到期', 'Expire', 'Traffic')" in script_text
+	match = re.search(r'exclude-filter:\s*"(\(\?i\)[^"]+)"', script_text)
+	assert match is not None
+	pattern = re.compile(match.group(1))
 
-	sample_lines = [
-		'proxies:\n',
-		"  - {name: '剩余流量：1005.61 GB', type: hysteria2, server: a.example, port: 18385}\n",
-		"  - {name: '距离下次重置剩余：23 天', type: hysteria2, server: a.example, port: 18385}\n",
-		'  - {name: 套餐到期：2027-02-01, type: hysteria2, server: a.example, port: 18385}\n',
-		"  - {name: '🇸🇬 SG新加坡-1', type: hysteria2, server: sg.example, port: 18383}\n",
-		"  - {name: '🇭🇰 HK香港-1-国内官网：ktm01.com', type: hysteria2, server: hk.example, port: 18385}\n",
-		"  - {name: '🇸🇬 SG新加坡-01-国内官网：ktm.ooo', type: vmess, server: vm.example, port: 12901}\n",
-		'proxy-groups:\n',
+	dropped_names = [
+		'剩余流量：47.98 GB',
+		'距离下次重置剩余：10 天',
+		'套餐到期：2027-01-19',
+		'建议：感到卡顿请切换到专线节点',
+		'放丢失官网:https://love3.p6m6.com',
 	]
-	dummy_keywords = ('剩余流量', '距离下次', '套餐到期', '剩余', '重置', '到期', 'Expire', 'Traffic')
-	kept = [line for line in sample_lines if 'type:' in line and not any(k in line for k in dummy_keywords)]
-	assert len(kept) == 3
-	assert any('type: hysteria2' in line and 'SG新加坡-1' in line for line in kept)
-	assert any('type: hysteria2' in line and 'ktm01.com' in line for line in kept)
-	assert any('type: vmess' in line and 'ktm.ooo' in line for line in kept)
+	kept_names = [
+		'🇭🇰 HK香港-1-国内官网：ktm01.com',
+		'🇸🇬【亚洲】新加坡01丨直连',
+		'🇭🇰【亚洲】香港01丨直连',
+		'🇸🇬 SG新加坡-01-国内官网：ktm.ooo',
+	]
+	for name in dropped_names:
+		assert pattern.search(name), f'Expected info node to be excluded: {name}'
+	for name in kept_names:
+		assert not pattern.search(name), f'Expected real node to be kept: {name}'

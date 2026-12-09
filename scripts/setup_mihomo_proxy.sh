@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# 启动 mihomo 透明代理，强制调度低风控免滑块节点。
+# 启动 mihomo 透明代理，支持多订阅热备、原生过滤、IP 去重测速与 AgentRouter 过盾节点锁定。
 # 环境变量支持:
 #   CHECKIN_PROXY_URL       已有的直接代理地址
-#   PROXY_SUBSCRIPTION_URL  订阅链接
-#   PROXY_TEST_URL          测速目标，默认 https://www.gstatic.com/generate_204
+#   PROXY_SUBSCRIPTION_URL  订阅链接（支持换行、逗号或竖线分隔多个订阅）
+#   PROXY_TEST_URL          测速目标，默认 https://www.google.com/generate_204
 #   PROXY_REQUIRED          true 时测速失败退出 1
 #   PROXY_PORT              本地 mixed-port，默认 7890
 
@@ -29,60 +29,53 @@ fi
 
 PROXY_DIR="${RUNNER_TEMP:-/tmp}/checkin-proxy"
 PROXY_PORT="${PROXY_PORT:-7890}"
-PROXY_TEST_URL="${PROXY_TEST_URL:-https://www.gstatic.com/generate_204}"
+PROXY_TEST_URL="${PROXY_TEST_URL:-https://www.google.com/generate_204}"
 MIHOMO_VERSION="${MIHOMO_VERSION:-v1.19.27}"
 PROXY_REQUIRED="${PROXY_REQUIRED:-false}"
 
-# Detect runner's direct public IP first to prevent any false-positive bypass
 RUNNER_DIRECT_IP=$(curl -s --max-time 6 "https://api.ipify.org" 2>/dev/null || echo "")
 echo "[INFO] Runner direct public IP: ${RUNNER_DIRECT_IP:-unknown}"
 
 mkdir -p "${PROXY_DIR}"
 cd "${PROXY_DIR}"
 
-echo "[INFO] Pre-fetching subscription file..."
-if ! curl --retry 5 --retry-delay 3 --retry-all-errors --http1.1 -fsSL -k -H "User-Agent: ClashMeta" -o subscription.yaml \
-	"${PROXY_SUBSCRIPTION_URL}"; then
-	echo "[WARN] Failed to pre-fetch subscription, skip proxy setup"
+# Split PROXY_SUBSCRIPTION_URL on newlines, commas, or pipes
+mapfile -t SUB_URLS < <(python3 -c '
+import os, re
+raw = os.environ.get("PROXY_SUBSCRIPTION_URL", "")
+for item in re.split(r"[\r\n,|]+", raw):
+    u = item.strip()
+    if u:
+        print(u)
+')
+
+SUB_NAMES=()
+SUB_IDX=0
+for sub_url in "${SUB_URLS[@]}"; do
+	SUB_IDX=$((SUB_IDX + 1))
+	sub_file="sub_${SUB_IDX}.yaml"
+	echo "[INFO] Pre-fetching subscription #${SUB_IDX}..."
+	if curl --retry 3 --retry-delay 2 --retry-all-errors --http1.1 -fsSL -k -H "User-Agent: ClashMeta" -o "${sub_file}" "${sub_url}"; then
+		if [[ -s "${sub_file}" ]]; then
+			SUB_NAMES+=("sub_${SUB_IDX}")
+			echo "[INFO] Subscription #${SUB_IDX} downloaded ($(wc -c < "${sub_file}") bytes)"
+		else
+			echo "[WARN] Subscription #${SUB_IDX} is empty, skipping"
+			rm -f "${sub_file}"
+		fi
+	else
+		echo "[WARN] Failed to fetch subscription #${SUB_IDX}, skipping"
+		rm -f "${sub_file}"
+	fi
+done
+
+if [[ "${#SUB_NAMES[@]}" -eq 0 ]]; then
+	echo "[FAILED] No subscription could be downloaded"
 	if [[ "${PROXY_REQUIRED}" == "true" ]]; then
 		exit 1
 	fi
 	exit 0
 fi
-
-# Filter subscription using Python stdlib: retain all real proxy nodes across protocols while stripping dummy info lines
-echo "[INFO] Filtering and optimizing subscription proxy nodes..."
-python3 -c "
-with open('subscription.yaml', 'r', encoding='utf-8') as f:
-    lines = f.readlines()
-
-dummy_keywords = ('剩余流量', '距离下次', '套餐到期', '剩余', '重置', '到期', 'Expire', 'Traffic')
-new_lines = []
-proxy_lines = []
-in_proxies = False
-for line in lines:
-    if line.startswith('proxies:'):
-        in_proxies = True
-        new_lines.append(line)
-        continue
-    if in_proxies:
-        if line.startswith('proxy-groups:') or line.startswith('rules:') or (line and not line.startswith(' ') and not line.startswith('\t')):
-            in_proxies = False
-            new_lines.append(line)
-            continue
-        if 'type:' in line and not any(k in line for k in dummy_keywords):
-            new_lines.append(line)
-            proxy_lines.append(line)
-    else:
-        new_lines.append(line)
-
-if proxy_lines:
-    with open('subscription.yaml', 'w', encoding='utf-8') as f:
-        f.writelines(new_lines)
-    print(f'[INFO] Retained {len(proxy_lines)} real proxy nodes across all protocols')
-else:
-    print('[WARN] No single-line proxy nodes filtered, keeping original subscription')
-"
 
 echo "[INFO] Downloading mihomo ${MIHOMO_VERSION}..."
 ARCHIVE="mihomo-linux-amd64-${MIHOMO_VERSION}.gz"
@@ -98,7 +91,9 @@ gunzip -f "${ARCHIVE}"
 chmod +x "mihomo-linux-amd64-${MIHOMO_VERSION}"
 MIHOMO_BIN="${PROXY_DIR}/mihomo-linux-amd64-${MIHOMO_VERSION}"
 
-cat > config.yaml <<EOF
+# Generate config.yaml with native multi-subscription providers and exclude-filter
+{
+	cat <<EOF
 mixed-port: ${PROXY_PORT}
 allow-lan: false
 ipv6: false
@@ -108,13 +103,20 @@ unified-delay: true
 external-controller: 127.0.0.1:9090
 
 proxy-providers:
-  subscription:
+EOF
+	for sname in "${SUB_NAMES[@]}"; do
+		cat <<EOF
+  ${sname}:
     type: file
-    path: ./subscription.yaml
+    path: ./${sname}.yaml
+    exclude-filter: "(?i)剩余|距离下次|重置|到期|套餐|建议|防丢|放丢失|官网:|https?://|Expire|Traffic"
     health-check:
       enable: true
       interval: 120
       url: https://www.gstatic.com/generate_204
+EOF
+	done
+	cat <<EOF
 
 proxy-groups:
   - name: CHECKIN_AUTO
@@ -124,18 +126,27 @@ proxy-groups:
     tolerance: 150
     lazy: false
     use:
-      - subscription
+EOF
+	for sname in "${SUB_NAMES[@]}"; do
+		echo "      - ${sname}"
+	done
+	cat <<EOF
 
   - name: CHECKIN
     type: select
     proxies:
       - CHECKIN_AUTO
     use:
-      - subscription
+EOF
+	for sname in "${SUB_NAMES[@]}"; do
+		echo "      - ${sname}"
+	done
+	cat <<EOF
 
 rules:
   - MATCH,CHECKIN
 EOF
+} > config.yaml
 
 echo "[INFO] Starting mihomo on 127.0.0.1:${PROXY_PORT}..."
 nohup "${MIHOMO_BIN}" -d "${PROXY_DIR}" -f config.yaml > mihomo.log 2>&1 &
@@ -162,6 +173,7 @@ RUNNER_DIRECT_IP = "${RUNNER_DIRECT_IP}"
 GITHUB_ENV = os.environ.get("GITHUB_ENV", "")
 UA = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/138.0.0.0 Safari/537.36"
 
+
 def ctrl_req(path, method="GET", body=None, timeout=10):
     data = json.dumps(body).encode("utf-8") if body is not None else None
     headers = {"Content-Type": "application/json"} if body is not None else {}
@@ -169,6 +181,7 @@ def ctrl_req(path, method="GET", body=None, timeout=10):
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         raw = resp.read().decode("utf-8", errors="replace")
         return json.loads(raw) if raw.strip() else {}
+
 
 def get_alive_nodes():
     data = ctrl_req("/proxies")
@@ -190,9 +203,10 @@ def get_alive_nodes():
             dead.append((name, ptype))
     return alive, dead
 
+
 alive_nodes = []
 dead_nodes = []
-for round_idx in range(3):
+for _ in range(3):
     try:
         q = urllib.parse.urlencode({"url": TEST_URL, "timeout": "5000"})
         ctrl_req(f"/group/CHECKIN_AUTO/delay?{q}", timeout=12)
@@ -208,12 +222,14 @@ for round_idx in range(3):
 
 print(f"[INFO] Node benchmark summary: {len(alive_nodes)} alive, {len(dead_nodes)} dead/timeout")
 if not alive_nodes:
-    print("[FAILED] Proxy health check failed: 0 alive nodes in subscription")
+    print("[FAILED] Proxy health check failed: 0 alive nodes across subscriptions")
     sys.exit(2)
+
 
 def sort_key(item):
     name, ptype, delay = item
     proto_rank = 1 if "hysteria" in ptype.lower() else 0
+    quality_rank = 0 if any(k in name for k in ("原生", "直连", "专线", "IEPL", "IPLC")) else 1
     upper = name.upper()
     if "SG" in upper or "SINGAPORE" in name or "新加坡" in name:
         region_rank = 0
@@ -227,9 +243,11 @@ def sort_key(item):
         region_rank = 4
     else:
         region_rank = 5
-    return (proto_rank, region_rank, delay)
+    return (quality_rank, proto_rank, region_rank, delay)
+
 
 alive_nodes.sort(key=sort_key)
+
 
 def curl_get(url, max_time=10, ua=None):
     cmd = ["curl", "-sL", "-x", PROXY_URL, "--max-time", str(max_time)]
@@ -239,15 +257,23 @@ def curl_get(url, max_time=10, ua=None):
     res = subprocess.run(cmd, capture_output=True, text=True, errors="replace")
     return res.returncode, res.stdout.strip()
 
-def write_env_and_exit(node_name):
-    print(f"[INFO] Proxy is scoped to CHECKIN_PROXY_URL (browser/python only, not global HTTP_PROXY)")
+
+def write_env_and_exit():
+    print("[INFO] Proxy is scoped to CHECKIN_PROXY_URL (browser/python only, not global HTTP_PROXY)")
     if GITHUB_ENV:
         with open(GITHUB_ENV, "a", encoding="utf-8") as f:
             f.write(f"CHECKIN_PROXY_URL={PROXY_URL}\n")
     sys.exit(0)
 
+
 fastest_valid = None
+seen_ips = set()
+max_unique_ip_probes = 18
+
 for name, ptype, delay in alive_nodes:
+    if len(seen_ips) >= max_unique_ip_probes:
+        print(f"[INFO] Reached max unique IP probe cap ({max_unique_ip_probes}), stopping probe loop")
+        break
     try:
         ctrl_req("/proxies/CHECKIN", method="PUT", body={"name": name})
         ctrl_req("/connections", method="DELETE")
@@ -263,6 +289,11 @@ for name, ptype, delay in alive_nodes:
     if fastest_valid is None:
         fastest_valid = name
 
+    if out_ip in seen_ips:
+        print(f"[SKIP] {name} ({ptype}, {delay}ms) -> duplicate exit IP {out_ip}, skipping")
+        continue
+    seen_ips.add(out_ip)
+
     _, info_raw = curl_get("http://ip-api.com/line?fields=country,isp,query", max_time=6)
     info_parts = [p.strip() for p in info_raw.splitlines() if p.strip()]
     route_desc = " / ".join(info_parts) if info_parts else out_ip
@@ -276,7 +307,7 @@ for name, ptype, delay in alive_nodes:
     if "Agent Router" in title and not has_waf:
         print(f"[SUCCESS] Proxy is ready: {PROXY_URL}")
         print(f"[SUCCESS] Locked clean AgentRouter proxy node: {name} ({ptype}, {route_desc})")
-        write_env_and_exit(name)
+        write_env_and_exit()
 
 fallback_node = fastest_valid or alive_nodes[0][0]
 try:
@@ -284,9 +315,9 @@ try:
     ctrl_req("/connections", method="DELETE")
 except Exception:
     pass
-print(f"[WARN] All {len(alive_nodes)} alive proxy nodes triggered AgentRouter WAF challenge; keeping fastest alive node: {fallback_node}")
+print(f"[WARN] All {len(seen_ips)} probed exit IPs triggered AgentRouter WAF challenge; keeping fastest alive node: {fallback_node}")
 print(f"[SUCCESS] Proxy is ready (WAF-challenged): {PROXY_URL}")
-write_env_and_exit(fallback_node)
+write_env_and_exit()
 PYEOF
 SELECTOR_RC=$?
 set -e

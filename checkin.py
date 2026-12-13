@@ -16,11 +16,14 @@ if hasattr(sys.stdout, 'reconfigure'):
 if hasattr(sys.stderr, 'reconfigure'):
 	sys.stderr.reconfigure(line_buffering=True)
 
+from dataclasses import replace
+
 import httpx
 from cloakbrowser import launch_async
 from dotenv import load_dotenv
 
 from utils.browser import (
+	BrowserAuthCapture,
 	BrowserLoginResult,
 	has_session_cookie,
 	is_logged_in,
@@ -37,7 +40,12 @@ from utils.browser import (
 from utils.config import NEW_API_CHECKIN_PATH, AccountConfig, AppConfig, load_accounts_config
 from utils.debug import debug_print, is_debug_enabled
 from utils.headers import get_browser_headers
-from utils.newapi import CheckinResult, execute_new_api_checkin
+from utils.newapi import (
+	NEW_API_REFRESH_COOKIE_NAME,
+	CheckinResult,
+	exchange_refresh_cookie,
+	execute_new_api_checkin,
+)
 from utils.notify import notify
 from utils.oauth_agentrouter import (
 	DEFAULT_GITHUB_CLIENT_ID,
@@ -155,14 +163,16 @@ async def login_with_credentials(
 	provider_name: str,
 	email: str,
 	password: str,
+	*,
+	domain_override: str | None = None,
 ) -> BrowserLoginResult | None:
 	"""使用邮箱/用户名密码通过浏览器登录，返回 cookies、api_user、user_profile 与可选 access_token。"""
 	print(f'[PROCESSING] {account_name}: Logging in with credentials...')
 
-	primary_domain = provider_config.domain.rstrip('/')
+	primary_domain = (domain_override or provider_config.domain).rstrip('/')
 	backup_domain = (getattr(provider_config, 'backup_domain', None) or '').rstrip('/')
 	candidate_domains = [primary_domain]
-	if backup_domain and backup_domain != primary_domain:
+	if not domain_override and backup_domain and backup_domain != primary_domain:
 		candidate_domains.append(backup_domain)
 
 	settings = load_browser_login_settings(
@@ -190,78 +200,59 @@ async def login_with_credentials(
 		return None
 
 	page = None
-	captured_access_token: str | None = None
+	capture = None
 	try:
 		page = await context.new_page()
 		await prepare_browser_page(page)
+		capture = BrowserAuthCapture(page)
 
-		async def _on_login_response(response) -> None:
-			nonlocal captured_access_token
-			if captured_access_token is not None:
-				return
-			if '/api/user/login' not in response.url or response.status != 200:
-				return
+		active_domain = primary_domain
+		for idx, domain_candidate in enumerate(candidate_domains):
+			login_url = f'{domain_candidate}{provider_config.login_path}'
 			try:
-				payload = await response.json()
-				if isinstance(payload, dict) and payload.get('success') is True:
-					data = payload.get('data')
-					if isinstance(data, dict) and data.get('access_token'):
-						captured_access_token = str(data['access_token'])
-			except Exception:  # nosec B110
-				pass
-
-		page.on('response', _on_login_response)
-		try:
-			active_domain = primary_domain
-			for idx, domain_candidate in enumerate(candidate_domains):
-				login_url = f'{domain_candidate}{provider_config.login_path}'
-				try:
-					await navigate_login_page(
-						page,
-						login_url,
-						timeout_ms,
-						provider=provider_name,
-						account_name=account_name,
-					)
-					active_domain = domain_candidate
-					break
-				except Exception as nav_exc:
-					if idx < len(candidate_domains) - 1:
-						print(
-							f'[WARN] {account_name}: Primary domain {domain_candidate} navigation failed '
-							f'({nav_exc}), trying backup domain...'
-						)
-						continue
-					raise
-
-			if not await is_logged_in(page):
-				if await has_session_cookie(page):
-					print(f'[WARN] {account_name}: Stale session cookie on login page, forcing email login')
-				await save_login_screenshot(page, provider_name, account_name, 'before-email-login')
-				await login_with_email_form(
+				await navigate_login_page(
 					page,
-					email,
-					password,
+					login_url,
 					timeout_ms,
 					provider=provider_name,
 					account_name=account_name,
 				)
-			else:
-				print(f'[INFO] {account_name}: Browser profile already logged in')
+				active_domain = domain_candidate
+				break
+			except Exception as nav_exc:
+				if idx < len(candidate_domains) - 1:
+					print(
+						f'[WARN] {account_name}: Primary domain {domain_candidate} navigation failed '
+						f'({nav_exc}), trying backup domain...'
+					)
+					continue
+				raise
 
-			console_url = f'{active_domain}/console'
-			user_profile = await verify_browser_login(page, console_url, timeout_ms)
-		finally:
-			page.remove_listener('response', _on_login_response)
+		if not await is_logged_in(page):
+			if await has_session_cookie(page):
+				print(f'[WARN] {account_name}: Stale session cookie on login page, forcing email login')
+			await save_login_screenshot(page, provider_name, account_name, 'before-email-login')
+			await login_with_email_form(
+				page,
+				email,
+				password,
+				timeout_ms,
+				provider=provider_name,
+				account_name=account_name,
+			)
+		else:
+			print(f'[INFO] {account_name}: Browser profile already logged in')
+
+		console_url = f'{active_domain}{provider_config.console_path}'
+		user_profile = await verify_browser_login(page, console_url, timeout_ms, capture=capture)
 
 		if not user_profile:
 			cookies = await context.cookies()
 			cookie_names = [c.get('name') for c in cookies if c.get('name')]
-			print(f'[FAILED] {account_name}: Login failed - /api/user/self not verified')
+			print(f'[FAILED] {account_name}: Login failed - user session not verified')
 			debug_print(f'[INFO] {account_name}: Current URL: {page.url}')
 			debug_print(f'[INFO] {account_name}: Got cookies: {cookie_names}')
 			await save_login_screenshot(page, provider_name, account_name, 'not-authenticated', force=True)
-			await context.close()
 			return None
 
 		# 在真实浏览器环境内主动触发一次签到，避免外部 httpx 被 ESA WAF 拦截 403（仅用于旧版手动签到接口）
@@ -290,25 +281,30 @@ async def login_with_credentials(
 			cookie.get('name'): cookie.get('value') for cookie in cookies if cookie.get('name') and cookie.get('value')
 		}
 		api_user = str(user_profile['id']) if user_profile.get('id') is not None else None
+		access_token = capture.access_token
 
 		success_msg = f'[SUCCESS] {account_name}: Login successful, got {len(all_cookies)} cookies'
+		if access_token:
+			success_msg += ' + access_token'
 		if is_debug_enabled() and api_user:
 			success_msg += f', api_user={api_user}'
 		print(success_msg)
-		await context.close()
 		return BrowserLoginResult(
 			cookies=all_cookies,
 			api_user=api_user,
 			user_profile=user_profile,
-			access_token=captured_access_token,
+			access_token=access_token,
 		)
 
 	except Exception as e:
 		print(f'[FAILED] {account_name}: Error during login: {e}')
 		if page is not None:
 			await save_login_screenshot(page, provider_name, account_name, 'login-error', force=True)
-		await context.close()
 		return None
+	finally:
+		if capture is not None:
+			capture.detach()
+		await context.close()
 
 
 def get_user_info(client, headers, user_info_url: str):
@@ -564,30 +560,39 @@ async def check_in_account(account: AccountConfig, account_index: int, app_confi
 			print(f'[INFO] {account_name}: Attempting credential login ({login_id}) (priority)...')
 			max_cred_attempts = 2
 			for cred_attempt in range(1, max_cred_attempts + 1):
+				attempt_domain: str | None = None
 				if cred_attempt > 1:
 					print(f'[RETRY] {account_name}: Retrying AgentRouter credential login (attempt {cred_attempt}/{max_cred_attempts})...')
 					try:
 						from utils.proxy import heal_proxy_connection
 
-						heal_proxy_connection()
+						heal_proxy_connection(rotate_node=True)
 					except Exception:
 						pass
+					if provider_config.backup_domain and provider_config.backup_domain.rstrip('/') != provider_config.domain.rstrip('/'):
+						attempt_domain = provider_config.backup_domain.rstrip('/')
+						print(f'[INFO] {account_name}: Switching retry domain to backup: {attempt_domain}')
 					await asyncio.sleep(8)
+				login_kwargs = {'domain_override': attempt_domain} if attempt_domain else {}
 				login_result = await login_with_credentials(
 					account_name,
 					provider_config,
 					account.provider,
 					login_id,
 					account.password,
+					**login_kwargs,
 				)
 				if login_result:
+					effective_provider_config = (
+						replace(provider_config, domain=attempt_domain) if attempt_domain else provider_config
+					)
 					print(f'[AUTH] {account_name}: Using auth method -> credentials')
 					return await asyncio.to_thread(
 						run_check_in_requests,
 						login_result.cookies,
 						account,
 						account_name,
-						provider_config,
+						effective_provider_config,
 						api_user_override=login_result.api_user,
 						use_proxy=provider_config.use_proxy,
 						token=login_result.access_token,
@@ -1097,6 +1102,14 @@ def run_check_in_requests(
 			is_new_api = provider_config.sign_in_path == NEW_API_CHECKIN_PATH
 			provider_domain = provider_config.domain.rstrip('/') if is_new_api else provider_config.domain
 			headers = {'Accept': 'application/json'} if is_new_api else get_browser_headers(domain=provider_config.domain)
+			if is_new_api and not token and all_cookies.get(NEW_API_REFRESH_COOKIE_NAME):
+				refreshed_token, refresh_error = exchange_refresh_cookie(client, provider_domain)
+				if refreshed_token:
+					token = refreshed_token
+				else:
+					result = CheckinResult('failed', f'刷新会话令牌失败，未发送签到请求。{refresh_error}')
+					print(f'[FAILED] {account_name}: {result.message}')
+					return False, None, {'new_api_checkin': result}
 			api_user = api_user_override or account.api_user
 			if api_user and not (is_new_api and token):
 				headers[provider_config.api_user_key] = api_user
@@ -1164,6 +1177,35 @@ def run_check_in_requests(
 		return False, None, None
 
 
+def write_step_summary(rows: list[dict], success_count: int, total_count: int) -> None:
+	"""向 GitHub Actions 顶部摘要页面写入 Markdown 表格（不包含任何敏感凭据）。"""
+	summary_path = os.getenv('GITHUB_STEP_SUMMARY', '').strip()
+	if not summary_path:
+		return
+	proxy_node = os.getenv('CHECKIN_PROXY_NODE', '').strip() or 'direct / unset'
+	exec_time = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+	lines = [
+		'### AnyRouter & AgentRouter 自动签到摘要',
+		'',
+		f'- 执行时间: `{exec_time}`',
+		f'- 锁定节点: `{proxy_node}`',
+		f'- 汇总结果: **{success_count}/{total_count}** 成功',
+		'',
+		'| 账号 | 平台 | 状态 | 余额 / 已用 | 说明 |',
+		'| :--- | :--- | :---: | :--- | :--- |',
+	]
+	for row in rows:
+		lines.append(
+			f"| {row['name']} | {row['provider']} | {row['status']} | {row['balance']} | {row['note']} |"
+		)
+	lines.append('')
+	try:
+		with open(summary_path, 'a', encoding='utf-8') as f:
+			f.write('\n'.join(lines))
+	except Exception as exc:
+		print(f'[WARN] Failed to write GITHUB_STEP_SUMMARY: {exc}')
+
+
 async def main():
 	"""主函数"""
 	if is_debug_enabled():
@@ -1201,6 +1243,7 @@ async def main():
 	notification_content = []
 	current_balances = {}
 	account_check_in_details = {}
+	step_summary_rows: list[dict] = []
 	notified_accounts: set[str] = set()
 	need_notify = False
 	balance_changed = False
@@ -1216,6 +1259,21 @@ async def main():
 			new_api_checkin = user_info_after.get('new_api_checkin') if user_info_after else None
 			if success:
 				success_count += 1
+
+			account_name = account.get_display_name(i)
+			balance_str = '-'
+			if user_info_after and user_info_after.get('success'):
+				balance_str = f"${user_info_after['quota']:.2f} / ${user_info_after['used_quota']:.2f}"
+			note_str = new_api_checkin.message if new_api_checkin else ('已通过' if success else '失败（请查看截图/日志）')
+			step_summary_rows.append(
+				{
+					'name': account_name,
+					'provider': account.provider,
+					'status': 'SUCCESS' if success else 'FAILED',
+					'balance': balance_str,
+					'note': note_str.replace('|', '/').replace('\n', ' '),
+				}
+			)
 
 			should_notify_this_account = new_api_checkin is not None and new_api_checkin.state in (
 				'awarded',
@@ -1275,6 +1333,15 @@ async def main():
 		except Exception as e:
 			account_name = account.get_display_name(i)
 			print(f'[FAILED] {account_name} processing exception: {e}')
+			step_summary_rows.append(
+				{
+					'name': account_name,
+					'provider': account.provider,
+					'status': 'FAILED',
+					'balance': '-',
+					'note': f'exception: {str(e)[:60]}'.replace('|', '/').replace('\n', ' '),
+				}
+			)
 			need_notify = True
 			notification_content.append(f'[FAIL] {account_name} exception: {str(e)[:50]}...')
 			notified_accounts.add(account_name)
@@ -1305,6 +1372,8 @@ async def main():
 
 	if current_balance_hash:
 		save_balance_hash(current_balance_hash)
+
+	write_step_summary(step_summary_rows, success_count, total_count)
 
 	if need_notify and notification_content:
 		summary = [

@@ -18,6 +18,7 @@ class ProviderConfig:
 	name: str
 	domain: str
 	login_path: str = '/login'
+	console_path: str = '/console'
 	login_api_path: str = '/api/user/login'
 	backup_domain: str | None = None
 	sign_in_path: str | None = '/api/user/sign_in'
@@ -58,6 +59,7 @@ class ProviderConfig:
 			name=name,
 			domain=data['domain'],
 			login_path=data.get('login_path', defaults.login_path if defaults else '/login'),
+			console_path=data.get('console_path', defaults.console_path if defaults else '/console'),
 			login_api_path=data.get('login_api_path', defaults.login_api_path if defaults else '/api/user/login'),
 			backup_domain=data.get('backup_domain', defaults.backup_domain if defaults else None),
 			sign_in_path=data.get('sign_in_path', defaults.sign_in_path if defaults else '/api/user/sign_in'),
@@ -91,7 +93,8 @@ class AppConfig:
 			'anyrouter': ProviderConfig(
 				name='anyrouter',
 				domain='https://anyrouter.top',
-				login_path='/login',
+				login_path='/sign-in',
+				console_path='/dashboard',
 				sign_in_path=NEW_API_CHECKIN_PATH,
 				user_info_path='/api/user/self',
 				api_user_key='new-api-user',
@@ -280,10 +283,15 @@ def load_accounts_config() -> list[AccountConfig] | None:
 				)
 			)
 
+			cookies_val = account_dict.get('cookies')
+			has_refresh_cookie = (isinstance(cookies_val, dict) and bool(cookies_val.get('new_api_refresh'))) or (
+				isinstance(cookies_val, str) and 'new_api_refresh=' in cookies_val
+			)
+
 			if 'api_user' not in account_dict:
-				if not has_token and not has_login and not has_oauth:
+				if not has_token and not has_login and not has_oauth and not has_refresh_cookie:
 					print(
-						f'ERROR: Account {i + 1} missing required field (api_user) - only token, email+password, or OAuth login can omit it'
+						f'ERROR: Account {i + 1} missing required field (api_user) - only token, email+password, OAuth, or new_api_refresh cookie can omit it'
 					)
 					return None
 

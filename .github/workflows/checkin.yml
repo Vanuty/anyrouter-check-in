@@ -1,8 +1,8 @@
 name: AnyRouter 自动签到
 on:
   schedule:
-    # 每天北京时间约 09:05 与 19:05 执行（对应 UTC 01:05 与 11:05，避开全球 00:00/15:00 拥堵时段）
-    - cron: '5 1,11 * * *'
+    # 每天北京时间约 10:27 与 17:27 执行（对应 UTC 02:27 与 09:27，避开整点拥堵与跨零点风险）
+    - cron: '27 2,9 * * *'
   workflow_dispatch:
     inputs:
       debug:
@@ -17,6 +17,7 @@ on:
       - '.github/workflows/checkin.yml'
       - 'checkin.py'
       - 'utils/**'
+      - 'scripts/**'
 
 jobs:
   checkin:
@@ -151,7 +152,7 @@ jobs:
         path: checkin_screenshots/
         if-no-files-found: warn
         include-hidden-files: true
-        retention-days: 1
+        retention-days: 7
 
     - name: 停止代理
       if: always()

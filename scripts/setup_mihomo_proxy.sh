@@ -258,19 +258,28 @@ def curl_get(url, max_time=10, ua=None):
     return res.returncode, res.stdout.strip()
 
 
-def write_env_and_exit():
+def write_env_and_exit(selected_label="", clean_nodes_file=""):
     print("[INFO] Proxy is scoped to CHECKIN_PROXY_URL (browser/python only, not global HTTP_PROXY)")
     if GITHUB_ENV:
         with open(GITHUB_ENV, "a", encoding="utf-8") as f:
             f.write(f"CHECKIN_PROXY_URL={PROXY_URL}\n")
+            if clean_nodes_file:
+                f.write(f"CHECKIN_CLEAN_NODES_FILE={clean_nodes_file}\n")
+            if selected_label:
+                f.write(f"CHECKIN_PROXY_NODE={selected_label}\n")
     sys.exit(0)
 
 
 fastest_valid = None
+clean_nodes = []
 seen_ips = set()
 max_unique_ip_probes = 18
+max_clean_nodes = 4
 
 for name, ptype, delay in alive_nodes:
+    if len(clean_nodes) >= max_clean_nodes:
+        print(f"[INFO] Collected {len(clean_nodes)} clean nodes (cap={max_clean_nodes}), stopping probe loop")
+        break
     if len(seen_ips) >= max_unique_ip_probes:
         print(f"[INFO] Reached max unique IP probe cap ({max_unique_ip_probes}), stopping probe loop")
         break
@@ -305,9 +314,23 @@ for name, ptype, delay in alive_nodes:
     print(f"[PROBE] {name} ({ptype}, {delay}ms) -> {route_desc} | title={title!r} | waf={has_waf}")
 
     if "Agent Router" in title and not has_waf:
-        print(f"[SUCCESS] Proxy is ready: {PROXY_URL}")
-        print(f"[SUCCESS] Locked clean AgentRouter proxy node: {name} ({ptype}, {route_desc})")
-        write_env_and_exit()
+        clean_nodes.append({"name": name, "type": ptype, "route": route_desc})
+        print(f"[INFO] Clean AgentRouter candidate #{len(clean_nodes)}: {name} ({ptype}, {route_desc})")
+
+if clean_nodes:
+    primary = clean_nodes[0]
+    clean_nodes_file = os.path.join(os.getcwd(), "clean_nodes.json")
+    with open(clean_nodes_file, "w", encoding="utf-8") as f:
+        json.dump(clean_nodes, f, ensure_ascii=False, indent=2)
+    try:
+        ctrl_req("/proxies/CHECKIN", method="PUT", body={"name": primary["name"]})
+        ctrl_req("/connections", method="DELETE")
+    except Exception as exc:
+        print(f"[WARN] Failed to lock primary clean node {primary['name']}: {exc}")
+    selected_label = f"{primary['name']} ({primary['route']})"
+    print(f"[SUCCESS] Proxy is ready: {PROXY_URL}")
+    print(f"[SUCCESS] Locked clean AgentRouter proxy node pool ({len(clean_nodes)} node(s)); primary: {selected_label}")
+    write_env_and_exit(selected_label=selected_label, clean_nodes_file=clean_nodes_file)
 
 fallback_node = fastest_valid or alive_nodes[0][0]
 try:
@@ -317,7 +340,7 @@ except Exception:
     pass
 print(f"[WARN] All {len(seen_ips)} probed exit IPs triggered AgentRouter WAF challenge; keeping fastest alive node: {fallback_node}")
 print(f"[SUCCESS] Proxy is ready (WAF-challenged): {PROXY_URL}")
-write_env_and_exit()
+write_env_and_exit(selected_label=f"{fallback_node} (WAF-challenged)")
 PYEOF
 SELECTOR_RC=$?
 set -e

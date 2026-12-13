@@ -136,3 +136,158 @@ def test_mihomo_subscription_filter_keeps_hysteria2_and_vmess_real_nodes():
 		assert pattern.search(name), f'Expected info node to be excluded: {name}'
 	for name in kept_names:
 		assert not pattern.search(name), f'Expected real node to be kept: {name}'
+
+
+@pytest.mark.asyncio
+async def test_is_logged_in_rejects_redirect_query_param():
+	"""登录页 URL 的 redirect 参数包含 /console 或 /dashboard 时不能误判为已登录。"""
+	from utils.browser import _is_console_path, is_logged_in
+
+	class FakeLocator:
+		@property
+		def first(self):
+			return self
+
+		async def is_visible(self):
+			return False
+
+	class FakePage:
+		def __init__(self, url: str):
+			self.url = url
+
+		def locator(self, _selector: str):
+			return FakeLocator()
+
+	assert _is_console_path('https://agentrouter.org/login?redirect=/console') is False
+	assert _is_console_path('https://anyrouter.top/sign-in?redirect=/dashboard') is False
+	assert _is_console_path('https://agentrouter.org/console') is True
+	assert _is_console_path('https://anyrouter.top/dashboard/billing') is True
+	assert await is_logged_in(FakePage('https://agentrouter.org/login?redirect=/console')) is False
+	assert await is_logged_in(FakePage('https://anyrouter.top/sign-in?redirect=/dashboard')) is False
+	assert await is_logged_in(FakePage('https://anyrouter.top/dashboard')) is True
+
+
+def test_nested_user_profile_and_refresh_cookie_exchange():
+	"""兼容 New API v1.0 嵌套 data.user 资料及 new_api_refresh 交换短期令牌。"""
+	from utils.browser import _extract_user_profile
+	from utils.newapi import exchange_refresh_cookie
+
+	payload = {'success': True, 'data': {'access_token': 'jwt_v1', 'user': {'id': 99, 'username': 'alice'}}}
+	assert _extract_user_profile(payload) == {'id': 99, 'username': 'alice'}
+
+	class FakeClient:
+		def post(self, url, headers=None):
+			assert url == 'https://anyrouter.top/api/user/auth/refresh'
+			return httpx.Response(200, json=payload)
+
+	token, err = exchange_refresh_cookie(FakeClient(), 'https://anyrouter.top/')
+	assert token == 'jwt_v1'
+	assert err == ''
+
+
+def test_rotate_clean_proxy_node_cycles_pool(tmp_path, monkeypatch):
+	"""rotate_clean_proxy_node 按顺序轮换 clean_nodes.json 并调用 mihomo 切换节点。"""
+	import json
+
+	import utils.proxy as proxy_mod
+
+	nodes_file = tmp_path / 'clean_nodes.json'
+	nodes_file.write_text(
+		json.dumps(
+			[
+				{'name': 'node-a', 'type': 'Hysteria2', 'route': 'SG / 1.1.1.1'},
+				{'name': 'node-b', 'type': 'Trojan', 'route': 'JP / 2.2.2.2'},
+			]
+		),
+		encoding='utf-8',
+	)
+	monkeypatch.setenv('CHECKIN_CLEAN_NODES_FILE', str(nodes_file))
+	monkeypatch.setattr(proxy_mod, '_clean_node_index', 0)
+
+	seen_requests: list[tuple[str, str]] = []
+
+	class FakeResp:
+		def __enter__(self):
+			return self
+
+		def __exit__(self, *args):
+			return False
+
+	def fake_urlopen(req, timeout=3.0):
+		seen_requests.append((req.get_method(), req.full_url))
+		return FakeResp()
+
+	with patch('urllib.request.urlopen', fake_urlopen):
+		first = proxy_mod.rotate_clean_proxy_node()
+		second = proxy_mod.rotate_clean_proxy_node()
+
+	assert first == 'node-b'
+	assert second == 'node-a'
+	assert ('PUT', 'http://127.0.0.1:9090/proxies/CHECKIN') in seen_requests
+
+
+@pytest.mark.asyncio
+async def test_agentrouter_retry_rotates_node_and_switches_backup_domain(monkeypatch):
+	"""AgentRouter 第 2 次重试时应触发节点轮换并切换备用域名。"""
+	monkeypatch.delenv('PROVIDERS', raising=False)
+	app_config = AppConfig.load_from_env()
+	account = AccountConfig(
+		cookies=None,
+		username='github_727316',
+		password='pw',
+		provider='agentrouter',
+		name='AR-Retry',
+	)
+
+	seen_domains: list[str | None] = []
+	heal_calls: list[bool] = []
+
+	async def fake_login(account_name, provider_config, provider_name, email, password, **kwargs):
+		seen_domains.append(kwargs.get('domain_override'))
+		if len(seen_domains) == 1:
+			return None
+		return BrowserLoginResult(
+			cookies={'session': 'new_sess'},
+			api_user='727317',
+			user_profile={'id': 727317, 'quota': 500000000, 'used_quota': 0},
+		)
+
+	monkeypatch.setattr(checkin, 'login_with_credentials', fake_login)
+	monkeypatch.setattr('asyncio.sleep', AsyncMock())
+	seen_req_domains: list[str] = []
+
+	def fake_req(cookies, acc, name, cfg, **kwargs):
+		seen_req_domains.append(cfg.domain)
+		return True, {'success': True, 'quota': 1000.0, 'used_quota': 0.0}, {'success': True, 'quota': 1000.0, 'used_quota': 0.0}
+
+	monkeypatch.setattr(checkin, 'run_check_in_requests', fake_req)
+
+	with patch('utils.proxy.heal_proxy_connection', side_effect=lambda rotate_node=False, **kw: heal_calls.append(rotate_node)):
+		ok, _, _ = await checkin.check_in_account(account, 0, app_config)
+
+	assert ok is True
+	assert heal_calls == [True]
+	assert seen_domains == [None, 'https://ps.air-outer.com']
+	assert seen_req_domains == ['https://ps.air-outer.com']
+
+
+def test_write_step_summary_markdown(tmp_path, monkeypatch):
+	"""write_step_summary 输出包含节点与账号结果的 Markdown 表格。"""
+	summary_file = tmp_path / 'step_summary.md'
+	monkeypatch.setenv('GITHUB_STEP_SUMMARY', str(summary_file))
+	monkeypatch.setenv('CHECKIN_PROXY_NODE', 'SG-01 (139.162.48.52)')
+
+	checkin.write_step_summary(
+		[
+			{'name': 'AnyRouter-Anthropic', 'provider': 'anyrouter', 'status': 'SUCCESS', 'balance': '$1289.09 / $60.91', 'note': '已签到'},
+			{'name': 'AgentRouter-GitHub', 'provider': 'agentrouter', 'status': 'FAILED', 'balance': '-', 'note': '登录失败'},
+		],
+		1,
+		2,
+	)
+
+	text = summary_file.read_text(encoding='utf-8')
+	assert 'SG-01 (139.162.48.52)' in text
+	assert '**1/2** 成功' in text
+	assert '| AnyRouter-Anthropic | anyrouter | SUCCESS | $1289.09 / $60.91 | 已签到 |' in text
+	assert '| AgentRouter-GitHub | agentrouter | FAILED | - | 登录失败 |' in text
